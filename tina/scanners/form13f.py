@@ -256,7 +256,7 @@ def run_scan(funds: list[dict], st: dict) -> None:
                 for c in pile_in_candidates:
                     ticker = c["ticker"]
                     cap    = cap_data.get(ticker, {}).get("market_cap")
-                    if cap is not None and cap > 2_000_000_000:
+                    if cap is None or cap > 2_000_000_000:
                         continue
                     total_inst = (
                         sum(
