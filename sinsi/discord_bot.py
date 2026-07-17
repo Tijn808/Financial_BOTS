@@ -18,6 +18,7 @@ load_dotenv()
 
 _WEBHOOK          = os.environ.get("DISCORD_WEBHOOK_URL")
 _WATCHLIST_WEBHOOK = os.environ.get("DISCORD_WATCHLIST_WEBHOOK_URL") or _WEBHOOK
+_GRANTS_WEBHOOK   = os.environ.get("DISCORD_GRANTS_WEBHOOK_URL")
 _MSG_ID_FILE      = Path("state/watchlist_msg_id.txt")
 
 COLORS = {
@@ -31,6 +32,7 @@ COLORS = {
     "discovery":     0x1DB954,  # green
     "dilution":      0xC0392B,  # dark red
     "lookup":        0x00B4D8,  # cyan
+    "grant":         0xF4D03F,  # gold
 }
 
 
@@ -829,3 +831,56 @@ def post_activist_tina(
         ("📄 View Filing", filing["link"]),
         ("📊 Finviz",      f"https://finviz.com/quote.ashx?t={ticker}"),
     ))
+
+
+def post_grant_alert(award: dict, on_watchlist: bool = False) -> None:
+    """Post a federal contract/grant award to the grants Discord channel."""
+    if not _GRANTS_WEBHOOK:
+        return
+
+    award_id    = award.get("Award ID", "N/A")
+    recipient   = award.get("Recipient Name") or "Unknown Recipient"
+    amount      = award.get("Award Amount")
+    agency      = award.get("Awarding Agency") or award.get("Awarding Sub Agency") or "Unknown Agency"
+    sub_agency  = award.get("Awarding Sub Agency") or ""
+    award_type  = award.get("Award Type") or "Award"
+    description = award.get("Description") or ""
+    start_date  = award.get("Start Date") or ""
+    internal_id = award.get("generated_internal_id") or ""
+
+    is_contract = award_type.upper() in ("A", "B", "C", "D") or "CONTRACT" in award_type.upper()
+    type_label  = "Contract" if is_contract else "Grant/Agreement"
+
+    amount_str  = _fmt_usd(amount) if amount else "N/A"
+    title_flag  = " ⭐ WATCHLIST HIT" if on_watchlist else ""
+    title       = f"🏛️ New Federal {type_label}{title_flag}"
+
+    fields = [
+        {"name": "Recipient",   "value": recipient,  "inline": True},
+        {"name": "Amount",      "value": amount_str, "inline": True},
+        {"name": "Agency",      "value": agency,     "inline": True},
+    ]
+    if sub_agency and sub_agency != agency:
+        fields.append({"name": "Sub-Agency", "value": sub_agency, "inline": True})
+    if start_date:
+        fields.append({"name": "Start Date", "value": start_date, "inline": True})
+    if description:
+        desc_short = description[:200] + "…" if len(description) > 200 else description
+        fields.append({"name": "Description", "value": desc_short, "inline": False})
+
+    embed = {
+        "title":     title,
+        "color":     COLORS["grant"],
+        "fields":    fields,
+        "footer":    {"text": f"USASpending · {award_id}"},
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+    buttons = []
+    if internal_id:
+        buttons.append(("📄 View Award", f"https://www.usaspending.gov/award/{internal_id}"))
+
+    payload: dict = {"embeds": [embed]}
+    if buttons:
+        payload["components"] = _buttons(*buttons)
+    requests.post(_GRANTS_WEBHOOK, json=payload, timeout=10).raise_for_status()

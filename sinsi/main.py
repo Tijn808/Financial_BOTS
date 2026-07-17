@@ -50,7 +50,7 @@ except BlockingIOError:
 import config
 import state as st
 from data.edgar import resolve_ticker
-from scanners import activist, dilution, discovery, form4, squeeze
+from scanners import activist, dilution, discovery, form4, squeeze, grants
 
 WATCHLIST_FILE = Path("watchlist.json")
 
@@ -343,6 +343,8 @@ def run_loop() -> None:
         print("Watchlist is empty — add tickers with:  python main.py --add AAPL")
 
     state = st.load()
+    _grants_cycle = 0
+    _GRANTS_EVERY = max(1, 7200 // config.POLL_INTERVAL)  # run grants ~every 2h
 
     while True:
         wl = load_watchlist()  # reload each cycle so --add takes effect without restart
@@ -383,6 +385,14 @@ def run_loop() -> None:
             discovery.run(state)
         except Exception as e:
             print(f"  [discovery] Fatal: {e}")
+
+        if _grants_cycle % _GRANTS_EVERY == 0:
+            try:
+                print(" Government grants/contracts (USASpending)")
+                grants.run(state)
+            except Exception as e:
+                print(f"  [grants] Fatal: {e}")
+        _grants_cycle += 1
 
         st.prune_old_cluster_data(state, config.CLUSTER_WINDOW_DAYS)
         st.save(state)

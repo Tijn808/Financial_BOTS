@@ -1417,14 +1417,15 @@ async def tag_style_ac(_interaction: discord.Interaction, current: str) -> list[
 @client.event
 async def on_ready():
     await tree.sync()
+    print("Slash commands synced")
     print(f"[tina/bot] Logged in as {client.user}")
-    tina_discord.post_status("🟢 **TINA is online.** Institutional scanning active.")
+    tina_discord.post_status("🟢 **TINA is online.** Alerts are active.")
 
 
 _offline_posted = False
 
 _OFFLINE_MSG = (
-    "🔴 **TINA has gone offline.** Scanning paused.\n"
+    "🔴 **TINA has gone offline.** Alerts are paused.\n"
     "Slash commands won't respond until it's back. Spam Tijn to turn his PC on."
 )
 

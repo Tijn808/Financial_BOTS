@@ -71,7 +71,10 @@ def run_scan(funds: list[dict], st: dict) -> None:
             state_mod.set_ticker(st, cusip_val, ticker)
 
         for h in holdings:
-            h["ticker"] = ticker_cache.get(h.get("cusip", ""), "")
+            ticker = ticker_cache.get(h.get("cusip", ""), "")
+            # Discard non-US tickers (e.g. "600519.SS", "0941.HK") that may have
+            # been cached before this fix — Finviz returns local currency caps for them.
+            h["ticker"] = ticker if "." not in ticker else ""
 
         # Name-based fallback for any still-unresolved positions
         unresolved_names = [h["name"] for h in holdings if not h.get("ticker") and h.get("name")]

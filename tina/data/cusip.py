@@ -43,10 +43,12 @@ def lookup_batch(cusips: list[str], cached: dict[str, str]) -> dict[str, str]:
                 data = item.get("data", [])
                 if not data:
                     continue
-                # Prefer US equity
+                # Only accept US-listed equity — non-US exchange tickers (e.g. SS, HK)
+                # return market caps in local currency (CNY/HKD) from Finviz, which
+                # would be misinterpreted as USD and corrupt the cap filters.
                 ticker = next(
                     (d["ticker"] for d in data if d.get("exchCode") in _US_EXCH and d.get("ticker")),
-                    data[0].get("ticker", ""),
+                    "",
                 )
                 if ticker:
                     result[cusip] = ticker
