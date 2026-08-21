@@ -492,6 +492,12 @@ def post_near_miss(
             "inline": False,
         })
 
+    # Show prior history, but do NOT record a flag: a near miss is explicitly a
+    # call we did not make, and counting it would corrupt the performance stats
+    # with tickers SINSI never actually flagged.
+    from data import performance as _perf
+    _nm_flag = _perf.flag_field(ticker, market.get("price")) if _perf.prior_flag(ticker) else None
+
     embed = {
         "author":      {"name": details["company"]},
         "title":       f"🔎 Near Miss — ${ticker}",
@@ -500,6 +506,9 @@ def post_near_miss(
         "fields":      fields,
         "footer":      {"text": f"Filed {entry.get('filed', '?')} · raise /filter min score to see fewer of these"},
     }
+    if _nm_flag:
+        embed.setdefault("fields", []).append(_nm_flag)
+
     _post("discovery", embed, _buttons(
         ("📄 View Filing", entry["link"]),
         ("📊 Finviz",      f"https://finviz.com/quote.ashx?t={ticker}"),

@@ -512,6 +512,8 @@ def run_loop() -> None:
         # months-long signal, so it is pruned on its own schedule.
         from data import accumulation
         accumulation.prune(state, config.ACCUM_WINDOW_DAYS)
+        _auto_add_repeat_flags(state)
+
         dropped = st.prune_seen_filings(state)
         if dropped:
             print(f"  [state] pruned {dropped} seen filing(s) older than "
@@ -522,6 +524,72 @@ def run_loop() -> None:
 
         print(f"[{_now()}] Scan complete. Next in {config.POLL_INTERVAL}s.")
         time.sleep(config.POLL_INTERVAL)
+
+
+def _auto_add_repeat_flags(state: dict) -> None:
+    """
+    Add tickers to the watchlist once SINSI has flagged them enough times.
+
+    A name that keeps alerting is one you are already following in practice, and
+    requiring a manual --add means the deeper history backfill and per-cycle
+    price refresh never kick in for exactly the tickers that generate the most
+    signal. Two flags is deliberately a low bar: one alert is an event, two is a
+    pattern.
+
+    Resolving a CIK costs an EDGAR call, so this runs at most a couple of adds
+    per cycle and only for tickers that are not already present.
+    """
+    if not config.AUTO_WATCHLIST_ENABLED:
+        return
+
+    from data import performance
+
+    wl      = load_watchlist()
+    present = {e["ticker"] for e in wl.get("tickers", [])}
+    added   = 0
+
+    for entry in performance.all_flags(state):
+        if added >= 2:            # bound the EDGAR calls per cycle
+            break
+        ticker = entry.get("ticker")
+        if not ticker or ticker in present:
+            continue
+        if (entry.get("alert_count") or 0) < config.AUTO_WATCHLIST_AFTER_FLAGS:
+            continue
+
+        try:
+            result = resolve_ticker(ticker)
+        except Exception as e:
+            print(f"  [auto-watchlist] {ticker}: CIK lookup failed, will retry: {e}")
+            continue
+        if result is None:
+            # Not on EDGAR (foreign issuer, fund, delisted). Skip permanently
+            # rather than retrying every cycle.
+            continue
+        cik, title = result
+
+        wl.setdefault("tickers", []).append({
+            "ticker":      ticker,
+            "cik":         cik,
+            "name":        title,
+            "added_date":  entry.get("first_date"),
+            # Anchor to the price at the FIRST flag, not today's, so the
+            # watchlist performance table agrees with the flag record.
+            "added_price": entry.get("first_price"),
+            "auto_added":  True,
+        })
+        present.add(ticker)
+        added += 1
+        print(f"  [auto-watchlist] Added {ticker} ({title}) after "
+              f"{entry.get('alert_count')} flags")
+
+    if added:
+        save_watchlist(wl)
+        try:
+            import discord_bot
+            discord_bot.update_watchlist_board(wl["tickers"])
+        except Exception as e:
+            print(f"  [auto-watchlist] Board update failed: {e}")
 
 
 def _maybe_post_daily_summary() -> None:

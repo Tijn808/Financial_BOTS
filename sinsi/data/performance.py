@@ -296,12 +296,26 @@ def flag_field(ticker: str | None, current_price: float | None) -> dict | None:
     """
     Build the "Since First Flag" embed field for any alert type.
 
-    Shared so every alert renders it identically. Returns None when the ticker
-    has never been flagged before, which is the correct output for a first
-    sighting — there is no history to show yet.
+    Shared so every alert renders it identically.
+
+    On a first sighting there is no history to compare against, but the card
+    still states the anchor price. Showing nothing meant the one number the
+    whole feature exists to capture — what this cost when we called it — was
+    invisible on exactly the alert that established it, and there was no way to
+    tell a first flag apart from tracking silently failing.
     """
     entry = prior_flag(ticker)
-    if not entry or not entry.get("first_price"):
+    if not entry:
+        if current_price:
+            return {
+                "name":   "📌 First Flag",
+                "value":  (f"⚪ First time SINSI has flagged **${ticker}** — "
+                           f"anchored at **${current_price:.2f}**\n"
+                           f"Future alerts will show the move from here."),
+                "inline": False,
+            }
+        return None
+    if not entry.get("first_price"):
         return None
 
     s = summarise_flag(entry, current_price)

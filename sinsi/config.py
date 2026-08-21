@@ -191,3 +191,12 @@ GRANT_SIGNED_ONLY = False
 # DIXIE MARINE -> Dixie Group. They must clear a higher bar before they are
 # worth your time verifying.
 GRANT_MIN_SCORE_LEAD = 35
+
+# ── Auto-watchlist ────────────────────────────────────────────────────────────
+# A ticker SINSI keeps flagging is one you are already effectively watching, so
+# it adds itself rather than waiting to be added by hand. Two flags is the bar:
+# one alert is a single event, two is a pattern worth following. Watchlist
+# membership brings the deeper Form 4 history backfill and per-cycle price
+# refresh, which is what makes flag tracking accurate for that ticker.
+AUTO_WATCHLIST_ENABLED     = True
+AUTO_WATCHLIST_AFTER_FLAGS = 2
