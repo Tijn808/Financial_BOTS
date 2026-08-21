@@ -455,6 +455,11 @@ def run_loop() -> None:
     _GRANTS_EVERY = max(1, 7200 // config.POLL_INTERVAL)  # run grants ~every 2h
 
     while True:
+        # Alert renderers record flags through this binding rather than having
+        # state threaded through every post_* signature — see data/performance.py.
+        from data import performance as _perf
+        _perf.bind_state(state)
+
         wl = load_watchlist()  # reload each cycle so --add takes effect without restart
         print(f"\n[{_now()}] Running scan ({len(wl.get('tickers', []))} tickers)…")
 

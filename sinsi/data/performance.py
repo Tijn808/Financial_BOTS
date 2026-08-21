@@ -232,3 +232,106 @@ def aggregate_by(state: dict, field: str) -> dict[str, dict]:
         b["win_rate"] = b["wins"] / b["n"] if b["n"] else 0.0
 
     return buckets
+
+
+# ── Ambient state binding ─────────────────────────────────────────────────────
+#
+# Flag recording was originally wired into individual scanners, which meant only
+# the three paths that had been touched recorded anything: a ticker could be
+# alerted repeatedly through cluster, sell, squeeze or activist alerts and never
+# appear in the ledger at all. RCG was alerted many times and was never recorded.
+#
+# The alert renderers live in discord_bot.py and have no access to the state
+# dict, and threading it through fourteen function signatures invites exactly
+# the same partial-wiring bug again. Instead the scanner binds the state object
+# once per cycle and the renderers use it ambiently. Single process, one state
+# object, so there is no ambiguity about which state is current.
+
+_STATE: dict | None = None
+
+
+def bind_state(state: dict) -> None:
+    """Make `state` the target for note_alert()/prior_flag() this cycle."""
+    global _STATE
+    _STATE = state
+
+
+def note_alert(
+    ticker: str | None,
+    price: float | None,
+    score: int | None = None,
+    kind: str = "alert",
+    company: str = "",
+) -> bool:
+    """
+    Record that an alert fired for `ticker`. Safe to call from anywhere.
+
+    Returns True if this was the first flag. A no-op when no state is bound or
+    no ticker is given, so alert types without a ticker cost nothing.
+    """
+    if _STATE is None or not ticker:
+        return False
+    return record_flag(_STATE, ticker, price, int(score or 0), kind,
+                       company=company)
+
+
+def prior_flag(ticker: str | None) -> dict | None:
+    """The flag record for `ticker` as it stands right now, or None."""
+    if _STATE is None or not ticker:
+        return None
+    return get_flag(_STATE, ticker)
+
+
+# Kinds whose "change since flag" reads in the opposite direction: a price fall
+# after a sell alert means the call was right. Kept explicit so the performance
+# summary never reports a bearish call that worked as a loss.
+BEARISH_KINDS = {"insider_sell", "cluster_sell", "dilution"}
+
+
+def is_bearish(kind: str | None) -> bool:
+    return (kind or "") in BEARISH_KINDS
+
+
+def flag_field(ticker: str | None, current_price: float | None) -> dict | None:
+    """
+    Build the "Since First Flag" embed field for any alert type.
+
+    Shared so every alert renders it identically. Returns None when the ticker
+    has never been flagged before, which is the correct output for a first
+    sighting — there is no history to show yet.
+    """
+    entry = prior_flag(ticker)
+    if not entry or not entry.get("first_price"):
+        return None
+
+    s = summarise_flag(entry, current_price)
+    if s["change_pct"] is None:
+        return None
+
+    days  = s["days"]
+    when  = f"{days}d ago" if days else "today"
+    good  = (s["change_pct"] < 0) if is_bearish(s["first_kind"]) else (s["change_pct"] > 0)
+    arrow = "🟢" if good else ("🔴" if s["change_pct"] else "⚪")
+
+    lines = [
+        f"{arrow} First flagged **{when}** ({s['first_date']}) at "
+        f"**${s['first_price']:.2f}**"
+        # Several alert types (cluster, activist, borrow) carry no score, and
+        # printing "score 0" for them reads as a real zero rather than absence.
+        + (f" · score {s['first_score']}" if s['first_score'] else "")
+        + f" ({s['first_kind']})",
+        f"Now **${s['price']:.2f}** — **{s['change_pct']:+.1%}** since flag",
+    ]
+    extra = []
+    # Only worth saying when the peak is meaningfully above the flag price;
+    # "peak +0.0%" on a freshly-flagged ticker is noise.
+    if s["peak_pct"] is not None and s["peak_pct"] > 0.005:
+        extra.append(f"peak {s['peak_pct']:+.1%}")
+    if s["drawdown_pct"] is not None and s["drawdown_pct"] < -0.01:
+        extra.append(f"{s['drawdown_pct']:.1%} off peak")
+    if s["alert_count"]:
+        extra.append(f"**{s['alert_count']}** prior alert(s)")
+    if extra:
+        lines.append(" · ".join(extra))
+
+    return {"name": "📌 Since First Flag", "value": "\n".join(lines), "inline": False}

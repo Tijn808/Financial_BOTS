@@ -68,6 +68,50 @@ def _pa_field(market: dict, notable_only: bool = False) -> dict | None:
 
 # ── Alert types ────────────────────────────────────────────────────────────────
 
+# ── Flag context (shared by every ticker-bearing alert) ───────────────────────
+
+def _flag(ticker, market=None, score=None, kind="alert", company=""):
+    """
+    Record this alert and return the "Since First Flag" field, if any.
+
+    Called by every alert that names a ticker. Centralised deliberately: the
+    first version of flag tracking was wired into individual scanners and only
+    three of fourteen alert paths ever recorded anything, so a heavily-alerted
+    ticker like RCG accumulated no history at all.
+
+    Order matters — the field is built from the record as it stood BEFORE this
+    alert, so a card never cites itself as its own prior history.
+    """
+    from data import performance
+    market = market or {}
+    price  = market.get("price")
+    field  = performance.flag_field(ticker, price)
+    performance.note_alert(ticker, price, score, kind, company)
+    return field
+
+
+def _quiet_market(ticker):
+    """
+    Market data for an alert type that was not given any.
+
+    Cluster and activist alerts carry no Finviz payload, but the flag record
+    needs a price. get_market_data is TTL-cached, so in practice this reuses
+    what another scanner already fetched this cycle rather than adding a call.
+    """
+    try:
+        from data.market import get_market_data
+        return get_market_data(ticker) or {}
+    except Exception:
+        return {}
+
+
+def _append_flag(fields, ticker, market=None, score=None, kind="alert", company=""):
+    f = _flag(ticker, market, score, kind, company)
+    if f:
+        fields.append(f)
+    return fields
+
+
 def post_insider_buy(
     ticker: str,
     filing: dict,
@@ -184,6 +228,8 @@ def post_insider_sell(
         if pa:
             fields.append(pa)
 
+    _append_flag(fields, ticker, market, score, "insider_sell")
+
     embed = {
         "author":      {"name": details["company"]},
         "title":       f"📉 Insider Sale — ${ticker}",
@@ -216,6 +262,12 @@ def post_cluster_sell(ticker: str, company: str, sells: list[dict], edgar_url: s
         ),
         "footer": {"text": f"Cluster detected — {ticker}"},
     }
+    # Flag context. Cluster alerts previously recorded nothing, which is why
+    # a repeatedly-clustered ticker never built up any history.
+    _fld = _flag(ticker, _quiet_market(ticker), None, "cluster_sell", company)
+    if _fld:
+        embed.setdefault("fields", []).append(_fld)
+
     _post("cluster_sell", embed, _buttons(
         ("📄 SEC Filings", edgar_url),
         ("📊 Finviz",      f"https://finviz.com/quote.ashx?t={ticker}"),
@@ -240,6 +292,12 @@ def post_cluster_buy(ticker: str, company: str, buys: list[dict], edgar_url: str
         ),
         "footer": {"text": f"Cluster detected — {ticker}"},
     }
+    # Flag context. Cluster alerts previously recorded nothing, which is why
+    # a repeatedly-clustered ticker never built up any history.
+    _fld = _flag(ticker, _quiet_market(ticker), None, "cluster", company)
+    if _fld:
+        embed.setdefault("fields", []).append(_fld)
+
     _post("cluster_buy", embed, _buttons(
         ("📄 SEC Filings", edgar_url),
         ("📊 Finviz", f"https://finviz.com/quote.ashx?t={ticker}"),
@@ -279,6 +337,8 @@ def post_squeeze(
     if pa:
         fields.append(pa)
 
+    _append_flag(fields, ticker, market, score, "squeeze")
+
     embed = {
         "title":  f"🟠 Squeeze Setup — ${ticker}",
         "url":    f"https://finviz.com/quote.ashx?t={ticker}",
@@ -294,6 +354,8 @@ def post_squeeze(
 def post_high_borrow(ticker: str, rate: float, market: dict) -> None:
     short_pct = market.get("short_pct_float")
     float_sh  = market.get("float_shares")
+
+    _extra = _flag(ticker, market, None, "high_borrow")
 
     embed = {
         "title":       f"💸 High Borrow Rate — ${ticker}",
@@ -333,6 +395,8 @@ def post_discovery(
     sector  = market.get("sector", "")
 
     is_plan = details["is_10b5_plan"]
+    if _extra:
+        embed["fields"].append(_extra)
     plan_line = (
         "📋 Pre-scheduled 10b5-1 plan"
         if is_plan else
@@ -764,6 +828,8 @@ def post_confluence(
     )
     n = len(institutions)
 
+    _extra = _flag(ticker, _quiet_market(ticker), None, "activist", company)
+
     embed = {
         "author": {"name": company},
         "title":  f"🔥 Smart Money Confluence — ${ticker}",
@@ -801,6 +867,8 @@ def post_activist_tina(
     """Fire when an activist 13D/13G is filed on a stock that TINA's institutions hold.
 
     institutions: list from tina_bridge.get_all_tina_tickers()[ticker]
+    if _extra:
+        embed["fields"].append(_extra)
     """
     total_inst = sum(h["value_usd"] for h in institutions)
     inst_lines = "\n".join(

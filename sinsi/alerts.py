@@ -235,36 +235,44 @@ class InsiderBuyAlert:
         What has happened since SINSI first called this name.
 
         Shown on repeat alerts so a second card is read against the first rather
-        than as fresh news — a ticker being flagged again after running +30% is a
+        than as fresh news — a ticker flagged again after running +30% is a very
         different proposition from one flagged again after falling 20%.
-        """
-        from data.performance import summarise_flag
 
+        Rendering lives in data/performance.flag_field() so that every alert
+        type produces an identical block. Keeping a private copy here is what
+        left cluster, sell and squeeze alerts with no flag context at all.
+        """
+        from data.performance import summarise_flag, flag_field, is_bearish
+
+        # prior_flag is captured by the scanner before recording, so prefer it;
+        # fall back to the ambient state for callers that do not set it.
         if not self.prior_flag or not self.prior_flag.get("first_price"):
-            return None
+            return flag_field(self.ticker, self.market.get("price"))
 
         s = summarise_flag(self.prior_flag, self.market.get("price"))
         if s["change_pct"] is None:
             return None
 
-        days = s["days"]
-        when = f"{days}d ago" if days else "today"
-        arrow = "🟢" if s["change_pct"] > 0 else "🔴" if s["change_pct"] < 0 else "⚪"
+        days  = s["days"]
+        when  = f"{days}d ago" if days else "today"
+        good  = (s["change_pct"] < 0) if is_bearish(s["first_kind"]) else (s["change_pct"] > 0)
+        arrow = "🟢" if good else ("🔴" if s["change_pct"] else "⚪")
 
         lines = [
             f"{arrow} First flagged **{when}** ({s['first_date']}) at "
-            f"**${s['first_price']:.2f}** · score {s['first_score']} "
-            f"({s['first_kind']})",
+            f"**${s['first_price']:.2f}**"
+            + (f" · score {s['first_score']}" if s['first_score'] else "")
+            + f" ({s['first_kind']})",
             f"Now **${s['price']:.2f}** — **{s['change_pct']:+.1%}** since flag",
         ]
 
         extra = []
-        if s["peak_pct"] is not None:
+        if s["peak_pct"] is not None and s["peak_pct"] > 0.005:
             extra.append(f"peak {s['peak_pct']:+.1%}")
         if s["drawdown_pct"] is not None and s["drawdown_pct"] < -0.01:
             extra.append(f"{s['drawdown_pct']:.1%} off peak")
         if s["alert_count"]:
-            extra.append(f"{s['alert_count']} prior alert(s)")
+            extra.append(f"**{s['alert_count']}** prior alert(s)")
         if extra:
             lines.append(" · ".join(extra))
 
