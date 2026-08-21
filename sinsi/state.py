@@ -27,6 +27,10 @@ _EMPTY: dict = {
     # peak/low since, so alert quality can be measured after the fact.
     # See data/performance.py.
     "flagged":              {},
+
+    # Federal award alerting: ticker → {date, score} of the last posted award,
+    # so one prime winning several contracts in a week does not spam the channel.
+    "grant_alerts":         {},
 }
 
 

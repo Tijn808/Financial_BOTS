@@ -1,8 +1,20 @@
-"""USASpending.gov grant/contract scanner.
+"""USASpending.gov federal award scanner — contracts and grants.
 
-Polls the public USASpending API for new federal awards (contracts + grants)
-above a dollar threshold. Posts alerts to a dedicated Discord channel.
+Polls the public USASpending API for new federal awards, resolves each recipient
+to a listed company, and scores the award by how much it matters to that company.
 No API key required — public data, generous rate limits.
+
+Pipeline:
+  1. Query USASpending for recent awards above the dollar floor.
+  2. Resolve each recipient to a ticker (data/recipient.py). Unresolved means
+     untradeable — national labs, universities, nonprofits — and is dropped.
+  3. Fetch market data for surviving tickers only, so Finviz is called a handful
+     of times per cycle rather than once per award.
+  4. Score (data/grant_score.py) and post above the gate.
+
+Step 2 is doing most of the work. Measured on a live 30-day pull of 500 awards:
+301 distinct recipients, of which 20 were publicly traded. The scanner used to
+post all 301.
 """
 
 import time
@@ -10,14 +22,17 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
+import config
 import discord_bot
 import state as st
+import tina_bridge
+from data import performance, recipient
+from data.grant_score import calc_grant_score
+from data.market import get_market_data
 
 _API_URL = "https://api.usaspending.gov/api/v2/search/spending_by_award/"
 
-MIN_AWARD_USD  = 5_000_000  # minimum award to alert on ($5M)
-LOOKBACK_DAYS  = 7          # query this many days back on each run
-_SEEN_CAP      = 2_000      # max entries kept in state to avoid bloat
+_SEEN_CAP = 2_000  # max entries kept in state to avoid bloat
 
 # USASpending requires each request to contain types from ONE group only
 _CONTRACT_TYPES = ["A", "B", "C", "D"]
@@ -31,87 +46,254 @@ _FIELDS = [
 ]
 
 
-def _query(start_date: str, end_date: str, type_codes: list[str]) -> list[dict]:
+def _query(start_date: str, end_date: str, type_codes: list[str], page: int = 1) -> list[dict]:
     payload = {
         "filters": {
             "time_period": [{"start_date": start_date, "end_date": end_date}],
             "award_type_codes": type_codes,
-            "award_amounts": [{"lower_bound": MIN_AWARD_USD}],
+            "award_amounts": [{"lower_bound": config.GRANT_MIN_AWARD_USD}],
         },
         "fields": _FIELDS,
         "sort": "Award Amount",
         "order": "desc",
-        "limit": 50,
-        "page": 1,
+        "limit": 100,
+        "page": page,
     }
     resp = requests.post(_API_URL, json=payload, timeout=30)
     resp.raise_for_status()
     return resp.json().get("results", [])
 
 
-def _load_watchlist_names() -> set[str]:
-    """Return lowercase company name fragments from sinsi's watchlist.
+def _watchlist_tickers() -> set[str]:
+    """
+    Tickers on SINSI's watchlist.
 
-    We can't look up full names cheaply here, so we use the tickers themselves —
-    enough to catch obvious hits like "AAPL" in an Apple contract.
-    Full name matching can be added later via a cached name→ticker map.
+    The previous version iterated watchlist.json's ticker list and called
+    .lower() on each element — but those elements are dicts, so it raised
+    AttributeError on every run, was swallowed by a bare except, and returned an
+    empty set. The "⭐ WATCHLIST HIT" badge could therefore never appear.
     """
     try:
         import json
         from pathlib import Path
         data = json.loads(Path("watchlist.json").read_text())
-        tickers = data if isinstance(data, list) else data.get("tickers", [])
-        return {t.lower() for t in tickers}
-    except Exception:
+        entries = data if isinstance(data, list) else data.get("tickers", [])
+        out = set()
+        for e in entries:
+            t = e.get("ticker") if isinstance(e, dict) else e
+            if t:
+                out.add(str(t).upper())
+        return out
+    except Exception as e:
+        print(f"  [grants] Could not read watchlist: {e}")
         return set()
+
+
+def _fetch_awards() -> list[dict]:
+    end   = datetime.now(timezone.utc).date()
+    start = end - timedelta(days=config.GRANT_LOOKBACK_DAYS)
+
+    results: list[dict] = []
+    for label, types in (("contracts", _CONTRACT_TYPES), ("grants", _GRANT_TYPES)):
+        for page in range(1, config.GRANT_PAGES + 1):
+            try:
+                batch = _query(start.isoformat(), end.isoformat(), types, page)
+            except Exception as e:
+                print(f"  [grants] USASpending {label} p{page} fetch failed: {e}")
+                break
+            results.extend(batch)
+            time.sleep(0.4)
+            if len(batch) < 100:
+                break  # last page
+    return results
 
 
 def run(state: dict) -> None:
     seen: list[str] = state.setdefault("grants_seen", [])
-    seen_set         = set(seen)
+    seen_set = set(seen)
 
-    end   = datetime.now(timezone.utc).date()
-    start = end - timedelta(days=LOOKBACK_DAYS)
-
-    results: list[dict] = []
-    for label, types in (("contracts", _CONTRACT_TYPES), ("grants", _GRANT_TYPES)):
-        try:
-            batch = _query(start.isoformat(), end.isoformat(), types)
-            results.extend(batch)
-            time.sleep(0.5)
-        except Exception as e:
-            print(f"  [grants] USASpending {label} fetch failed: {e}")
+    results = _fetch_awards()
+    if not results:
+        print("  [grants] No awards returned")
+        return
 
     new_awards = [r for r in results if r.get("Award ID") and r["Award ID"] not in seen_set]
     if not new_awards:
         print(f"  [grants] {len(results)} awards scanned, none new")
         return
 
-    # On first ever run (seen list was empty before this fetch), seed silently so we
-    # don't flood Discord with the entire 7-day backlog on startup.
+    # First run: seed silently so we don't flood Discord with the whole backlog.
     if not seen_set:
         for r in results:
-            aid = r.get("Award ID")
-            if aid:
-                seen.append(aid)
-        print(f"  [grants] First run — seeded {len(seen)} existing awards, will alert on new ones next cycle")
+            if r.get("Award ID"):
+                seen.append(r["Award ID"])
+        print(f"  [grants] First run — seeded {len(seen)} existing awards, "
+              f"will alert on new ones next cycle")
         return
 
-    wl_names = _load_watchlist_names()
-    print(f"  [grants] {len(new_awards)} new awards to post")
+    # ── Resolve recipients to listed companies ────────────────────────────────
+    # Done before any market-data call: this is the filter that decides what is
+    # tradeable, and it costs nothing but a local index lookup.
+    resolved = recipient.resolve_many([r.get("Recipient Name") or "" for r in new_awards])
 
+    tradeable, dropped = [], 0
     for award in new_awards:
-        award_id   = award.get("Award ID", "")
-        recipient  = (award.get("Recipient Name") or "").lower()
-        on_watchlist = any(name in recipient for name in wl_names) if wl_names else False
+        name = award.get("Recipient Name") or ""
+        hit  = resolved.get(name)
+        if hit:
+            award["_ticker"], award["_confidence"] = hit
+            tradeable.append(award)
+        elif config.GRANT_PUBLIC_ONLY:
+            dropped += 1
+        else:
+            award["_ticker"], award["_confidence"] = None, "none"
+            tradeable.append(award)
+
+    print(f"  [grants] {len(new_awards)} new awards · {len(tradeable)} to listed "
+          f"companies · {dropped} untradeable (labs/universities/private)")
+
+    if not tradeable:
+        for r in new_awards:
+            seen.append(r["Award ID"])
+        _trim(state, seen)
+        return
+
+    wl_tickers    = _watchlist_tickers()
+    market_cache: dict[str, dict] = {}
+
+    # Keep only the strongest award per company this cycle. A big contractor can
+    # win a dozen separate awards in one window, and posting each as its own card
+    # buries the one small-cap award that actually matters.
+    best_by_ticker: dict[str, dict] = {}
+    passthrough: list[dict] = []
+    for award in tradeable:
+        tk = award.get("_ticker")
+        if not tk:
+            passthrough.append(award)
+            continue
+        prev = best_by_ticker.get(tk)
+        if prev is None or (award.get("Award Amount") or 0) > (prev.get("Award Amount") or 0):
+            best_by_ticker[tk] = award
+
+    superseded = len(tradeable) - len(best_by_ticker) - len(passthrough)
+    if superseded > 0:
+        print(f"  [grants] {superseded} smaller award(s) superseded by a larger one "
+              f"at the same company")
+    # Mark the superseded ones seen so they do not resurface next cycle.
+    kept_ids = {a.get("Award ID") for a in list(best_by_ticker.values()) + passthrough}
+    for award in tradeable:
+        aid = award.get("Award ID")
+        if aid and aid not in kept_ids:
+            seen.append(aid)
+            seen_set.add(aid)
+
+    for award in list(best_by_ticker.values()) + passthrough:
+        award_id = award.get("Award ID", "")
+        ticker   = award.get("_ticker")
+
+        market = {}
+        if ticker:
+            if ticker not in market_cache:
+                try:
+                    market_cache[ticker] = get_market_data(ticker)
+                except Exception:
+                    market_cache[ticker] = {}
+                time.sleep(1.1)  # Finviz courtesy delay
+            market = market_cache[ticker]
+
+        ctx = {
+            "confidence":      award.get("_confidence"),
+            "on_watchlist":    bool(ticker and ticker in wl_tickers),
+            # SINSI already flagged insider buying here — federal money arriving
+            # where insiders were accumulating is the combination worth catching.
+            "insider_flagged": bool(ticker and performance.is_flagged(state, ticker)),
+        }
         try:
-            discord_bot.post_grant_alert(award, on_watchlist=on_watchlist)
+            ctx["institutions"] = len(tina_bridge.get_institutional_holdings(ticker)) if ticker else 0
+        except Exception:
+            ctx["institutions"] = 0
+
+        score, factors = calc_grant_score(award, market, ctx)
+
+        if score < config.GRANT_MIN_SCORE:
+            print(f"    → Skip (score {score}): {ticker or '?'} "
+                  f"{award.get('Recipient Name')} ${award.get('Award Amount', 0):,.0f}")
             seen.append(award_id)
             seen_set.add(award_id)
+            continue
+
+        allowed, reason = _cooldown_ok(state, ticker, score)
+        if not allowed:
+            print(f"    → Suppress {ticker} ({reason})")
+            seen.append(award_id)
+            seen_set.add(award_id)
+            continue
+
+        print(f"    → Award (score {score}): {ticker} "
+              f"${award.get('Award Amount', 0):,.0f} {award.get('Recipient Name')}")
+        try:
+            discord_bot.post_grant_alert(
+                award,
+                on_watchlist = ctx["on_watchlist"],
+                ticker       = ticker,
+                score        = score,
+                factors      = factors,
+                market       = market,
+                confidence   = ctx["confidence"],
+            )
+            seen.append(award_id)
+            seen_set.add(award_id)
+            _mark_alerted(state, ticker, score)
+
+            if ticker:
+                performance.record_flag(
+                    state, ticker, market.get("price"), score, "grant",
+                    insider="", company=award.get("Recipient Name") or ticker,
+                )
             time.sleep(0.5)
         except Exception as e:
             print(f"  [grants] Failed to post {award_id}: {e}")
 
-    # Trim to avoid unbounded growth
+    _trim(state, seen)
+
+
+def _cooldown_ok(state: dict, ticker: str | None, score: int) -> tuple[bool, str]:
+    """
+    Rate-limit repeat awards at the same company.
+
+    Federal contracting is lumpy: a prime wins several awards in the same week,
+    and each one is genuinely new but tells you nothing the first did not. We
+    stay quiet for a cooldown unless the new award scores materially higher,
+    which is the case where something has actually changed.
+    """
+    if not ticker:
+        return True, ""
+    from datetime import date
+    prev = state.setdefault("grant_alerts", {}).get(ticker)
+    if not prev:
+        return True, "first award"
+
+    try:
+        days = (date.today() - date.fromisoformat(prev.get("date", ""))).days
+    except (ValueError, TypeError):
+        return True, "no valid prior date"
+
+    if days >= config.GRANT_TICKER_COOLDOWN_DAYS:
+        return True, f"{days}d since last"
+    if score >= prev.get("score", 0) + config.GRANT_ESCALATION_POINTS:
+        return True, f"score {score} vs {prev.get('score')} previously"
+    return False, f"cooldown {days}d of {config.GRANT_TICKER_COOLDOWN_DAYS}d"
+
+
+def _mark_alerted(state: dict, ticker: str | None, score: int) -> None:
+    if not ticker:
+        return
+    from datetime import date
+    state.setdefault("grant_alerts", {})[ticker] = {
+        "date": date.today().isoformat(), "score": score,
+    }
+
+
+def _trim(state: dict, seen: list[str]) -> None:
     if len(seen) > _SEEN_CAP:
         state["grants_seen"] = seen[-_SEEN_CAP:]

@@ -833,8 +833,22 @@ def post_activist_tina(
     ))
 
 
-def post_grant_alert(award: dict, on_watchlist: bool = False) -> None:
-    """Post a federal contract/grant award to the grants Discord channel."""
+def post_grant_alert(
+    award: dict,
+    on_watchlist: bool = False,
+    ticker: str | None = None,
+    score: int | None = None,
+    factors: list[str] | None = None,
+    market: dict | None = None,
+    confidence: str = "none",
+) -> None:
+    """Post a federal contract/grant award to the grants Discord channel.
+
+    The card leads with the resolved ticker and the award's size relative to
+    that company, because absolute award dollars say almost nothing on their
+    own — a $700M award to Regeneron is 0.8% of the company while a $627M award
+    to SIGA is three times its entire market cap.
+    """
     if not _GRANTS_WEBHOOK:
         return
 
@@ -852,14 +866,52 @@ def post_grant_alert(award: dict, on_watchlist: bool = False) -> None:
     type_label  = "Contract" if is_contract else "Grant/Agreement"
 
     amount_str  = _fmt_usd(amount) if amount else "N/A"
-    title_flag  = " ⭐ WATCHLIST HIT" if on_watchlist else ""
-    title       = f"🏛️ New Federal {type_label}{title_flag}"
+    market      = market or {}
+    factors     = factors or []
 
-    fields = [
+    if score is not None:
+        from data.grant_score import tier
+        tier_label, tier_emoji = tier(score)
+    else:
+        tier_label, tier_emoji = "", ""
+
+    title_flag = " ⭐ WATCHLIST" if on_watchlist else ""
+    if ticker:
+        title = f"{tier_emoji or '🏛️'} Federal {type_label} — ${ticker}{title_flag}"
+    else:
+        title = f"🏛️ New Federal {type_label}{title_flag}"
+
+    fields = []
+    if score is not None:
+        fields.append({
+            "name":   f"Significance  ·  {tier_label}  {tier_emoji}",
+            "value":  _score_bar(score),
+            "inline": False,
+        })
+
+    fields += [
         {"name": "Recipient",   "value": recipient,  "inline": True},
         {"name": "Amount",      "value": amount_str, "inline": True},
         {"name": "Agency",      "value": agency,     "inline": True},
     ]
+
+    # Size relative to the company — the number that decides whether this moves
+    # the stock at all.
+    cap = market.get("market_cap")
+    if ticker and cap:
+        ratio = (amount / cap) if amount else 0
+        fields.append({
+            "name":   "Vs Company",
+            "value":  f"Cap **{_fmt_cap(cap)}** · award = **{ratio:.1%}** of market cap",
+            "inline": False,
+        })
+    if confidence == "prefix":
+        fields.append({
+            "name":   "⚠️ Attribution",
+            "value":  (f"Matched to **${ticker}** from a subsidiary/unit name — "
+                       f"the award may sit in a division rather than move the parent."),
+            "inline": False,
+        })
     if sub_agency and sub_agency != agency:
         fields.append({"name": "Sub-Agency", "value": sub_agency, "inline": True})
     if start_date:
@@ -867,6 +919,13 @@ def post_grant_alert(award: dict, on_watchlist: bool = False) -> None:
     if description:
         desc_short = description[:200] + "…" if len(description) > 200 else description
         fields.append({"name": "Description", "value": desc_short, "inline": False})
+
+    if factors:
+        fields.append({
+            "name":   "Score Breakdown",
+            "value":  "\n".join(f"• {f}" for f in factors),
+            "inline": False,
+        })
 
     embed = {
         "title":     title,
@@ -879,6 +938,8 @@ def post_grant_alert(award: dict, on_watchlist: bool = False) -> None:
     buttons = []
     if internal_id:
         buttons.append(("📄 View Award", f"https://www.usaspending.gov/award/{internal_id}"))
+    if ticker:
+        buttons.append(("📊 Finviz", f"https://finviz.com/quote.ashx?t={ticker}"))
 
     payload: dict = {"embeds": [embed]}
     if buttons:

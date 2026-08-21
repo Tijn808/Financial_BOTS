@@ -112,3 +112,28 @@ LOOKUP_FILING_LIMIT    = 40            # raised from 15
 # ── Polling ───────────────────────────────────────────────────────────────────
 POLL_INTERVAL = 300   # seconds between full scans (5 min)
 LOOKBACK_DAYS = 7     # how far back to look for new filings on first run
+
+# ── Federal awards (USASpending) ──────────────────────────────────────────────
+# The old scanner posted every award above a flat $5M with no scoring, which
+# pointed it at the least tradeable end of the data: in a live 30-day sample the
+# 100 largest awards went almost entirely to national labs, universities and
+# nonprofits — 1 of 79 recipients was publicly traded.
+#
+# The floor is lower now because materiality, not absolute size, decides whether
+# an award matters. A $3M contract at a $40M-cap company is far more significant
+# than a $700M contract at Regeneron.
+GRANT_MIN_AWARD_USD   = 1_000_000
+GRANT_MIN_SCORE       = 40     # 40–55: notable, 55–70: strong, 70+: exceptional
+GRANT_LOOKBACK_DAYS   = 7
+GRANT_PAGES           = 3      # pages of 100 pulled per award-type group
+
+# Only alert on awards to listed companies. Everything else is untradeable, and
+# it is the overwhelming majority of federal spending. Turn off to see the raw
+# firehose again (unresolved recipients then post unscored).
+GRANT_PUBLIC_ONLY     = True
+
+# One company often wins many separate awards in a single window — Booz Allen
+# produced six qualifying awards in one 30-day sample. Post the strongest per
+# company and stay quiet afterwards unless a materially better award lands.
+GRANT_TICKER_COOLDOWN_DAYS = 7
+GRANT_ESCALATION_POINTS    = 10   # re-alert early only if this much higher-scoring
