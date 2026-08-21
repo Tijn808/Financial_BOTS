@@ -1,25 +1,23 @@
 """
 Federal award significance score — 0 to 100.
 
-The grants scanner previously had no scoring at all: every award above a flat
-$5M posted an identical card. That treats two very different facts the same way.
-Measured against live data on 2026-08-21:
+The scanner originally had no scoring: every award above a flat $5M posted an
+identical card. Adding a score exposed a deeper problem — the headline "Award
+Amount" is close to meaningless on its own. Measured against live data:
 
-    SIGA   $627M award  =  309%  of market cap      company-transforming
-    BAH  $1,176M award  =   12.8% of market cap     material
-    LMT  $2,033M award  =    1.5% of market cap     routine
-    REGN   $696M award  =    0.8% of market cap     noise
+    Boeing   $22,442M   but spread over 32.9 years and only 12% outlaid,
+                        on a contract that started years ago
+    SIGA        $627M   over a short term, at a company with $54M of revenue
 
-By absolute dollars Lockheed's award is the biggest of the four and SIGA's the
-smallest. By the only measure that moves a share price it is the exact reverse.
-So the score is built on the same principle as the insider engine: size relative
-to the company, not size in isolation.
+Raw dollars rank Boeing first by a factor of thirty-five. Every correction below
+moves the ranking toward SIGA, and each one is a fact the API already returned
+and the old scanner threw away.
 
-  Materiality (0–45): award value against market cap — the dominant term
-  Scale       (0–10): absolute size, so a huge award still registers anywhere
-  Program     (0–20): does the awarding office imply technical validation?
-  Commitment  (0–10): committed contract dollars vs a ceiling or a grant
-  Confluence  (0–15): are insiders or institutions already positioned here?
+  Impact      (0–40)  annualised award value against revenue and market cap
+  Novelty     (0–20)  is this a NEW award, or a modification to an old one?
+  Programme   (0–20)  PSC/NAICS work type and awarding office
+  Commitment  (0–10)  committed contract dollars vs an unexercised ceiling
+  Confluence  (0–10)  are insiders or institutions already positioned here?
 
 A prerequisite sits in front of all of it: the recipient must be a listed
 company (data/recipient.py). Most federal money goes to national labs,
@@ -27,19 +25,33 @@ universities and nonprofits, which are untradeable and are dropped outright.
 """
 
 import re
+from datetime import date
 
 import config
 
 
-# ── Program quality ───────────────────────────────────────────────────────────
-# Awards from research and acquisition offices carry technical validation: the
-# government evaluated the technology and chose to fund it. Block-grant and
-# administrative programs move money for reasons unrelated to company quality.
+# ── Product/Service Codes ─────────────────────────────────────────────────────
+# The PSC says what the government is actually buying. It is far more reliable
+# than parsing free-text descriptions, and it separates technology wins from
+# commodity staffing on contracts that otherwise look identical.
+#
+#   A    Research & development — the government funded a capability
+#   B/1  Special studies, weapons/space hardware
+#   D    IT and telecom services — real but competitive and low-margin
+#   R/S  Professional support, admin services — body-shop work
+#   M    Operation of government-owned facilities — an M&O contract, where the
+#        "award" is a site operating budget rather than company revenue
+_PSC_RD          = ("A",)
+_PSC_HARDWARE    = ("1", "2", "3", "4", "5", "6", "7", "B", "C")
+_PSC_IT          = ("D",)
+_PSC_SERVICES    = ("R", "S", "T", "U", "V", "W", "Y", "Z", "J", "H")
+_PSC_FACILITY_OP = ("M",)
 
 _ELITE_AGENCY = re.compile(
     r"DEFENSE\s+ADVANCED\s+RESEARCH|DARPA|"
     r"BIOMEDICAL\s+ADVANCED\s+RESEARCH|BARDA|"
-    r"MISSILE\s+DEFENSE|SPACE\s+FORCE|SPACE\s+DEVELOPMENT",
+    r"MISSILE\s+DEFENSE|SPACE\s+FORCE|SPACE\s+DEVELOPMENT|"
+    r"INTELLIGENCE\s+ADVANCED|IARPA",
     re.IGNORECASE,
 )
 _STRONG_AGENCY = re.compile(
@@ -50,28 +62,69 @@ _STRONG_AGENCY = re.compile(
     r"NATIONAL\s+INSTITUTES\s+OF\s+HEALTH|HEALTH\s+AND\s+HUMAN",
     re.IGNORECASE,
 )
-_WEAK_AGENCY = re.compile(
-    r"EDUCATION|HOUSING|AGRICULTURE|TRANSPORTATION\s+ADMIN|"
-    r"SOCIAL\s+SECURITY|INTERNAL\s+REVENUE|GENERAL\s+SERVICES",
-    re.IGNORECASE,
-)
 
-# SBIR/STTR Phase II means a Phase I prototype already cleared review — a real
-# technical milestone for a small company, and usually a precursor to Phase III
-# production dollars.
 _SBIR_PHASE2 = re.compile(r"(SBIR|STTR).{0,40}(PHASE\s*(II|2|III|3))", re.IGNORECASE)
 _SBIR_ANY    = re.compile(r"\b(SBIR|STTR)\b", re.IGNORECASE)
 
-# An IDIQ/BPA ceiling is permission to spend, not money committed. Treating a
-# $2B ceiling as $2B of revenue is the single easiest way to overstate an award.
-_CEILING = re.compile(
-    r"\b(IDIQ|INDEFINITE\s+DELIVERY|INDEFINITE\s+QUANTITY|"
-    r"BLANKET\s+PURCHASE|CEILING|MULTIPLE\s+AWARD|MAC\b|GWAC\b|"
-    r"NOT\s+TO\s+EXCEED)\b",
-    re.IGNORECASE,
-)
+# Contract Award Type is a clean enum from USASpending — vastly better than the
+# regex-on-description guessing this replaces.
+_CEILING_TYPES = ("INDEFINITE", "BPA", "BLANKET", "DELIVERY ORDER", "PURCHASE ORDER")
 
-_CONTRACT_TYPE_CODES = {"A", "B", "C", "D"}
+
+def _years(award: dict) -> float | None:
+    """Period of performance in years, or None if the dates are unusable."""
+    s, e = award.get("Start Date"), award.get("End Date")
+    if not s or not e:
+        return None
+    try:
+        d = (date.fromisoformat(e) - date.fromisoformat(s)).days
+    except (ValueError, TypeError):
+        return None
+    return d / 365.25 if d > 0 else None
+
+
+def annualised_value(award: dict) -> tuple[float, float | None]:
+    """
+    Award value per year, and the term it is spread over.
+
+    A contract running to 2050 does not pay out this quarter. Boeing's largest
+    award in the live sample was $22.4B across 32.9 years — $683M a year, about
+    0.7% of Boeing's revenue. Judging it on the headline figure overstated its
+    significance by more than thirty times.
+    """
+    amount = award.get("Award Amount") or 0.0
+    yrs    = _years(award)
+    if not yrs or yrs <= 1.0:
+        return amount, yrs
+    return amount / yrs, yrs
+
+
+def is_new_award(award: dict, window_days: int) -> bool | None:
+    """
+    Did this contract's period of performance begin recently?
+
+    USASpending surfaces an award whenever it is *modified*, so most large rows
+    are increments to contracts signed years ago. Those are not news: the
+    revenue was already known to the market. Returns None when Start Date is
+    missing rather than guessing.
+    """
+    s = award.get("Start Date")
+    if not s:
+        return None
+    try:
+        return (date.today() - date.fromisoformat(s)).days <= window_days
+    except (ValueError, TypeError):
+        return None
+
+
+def _psc_prefix(award: dict) -> str:
+    psc = award.get("PSC") or {}
+    return str(psc.get("code") or "")[:1].upper()
+
+
+def is_facility_operation(award: dict) -> bool:
+    """PSC 'M' — operating a government-owned site, not selling to government."""
+    return _psc_prefix(award) in _PSC_FACILITY_OP
 
 
 def calc_grant_score(
@@ -83,7 +136,7 @@ def calc_grant_score(
     Score one federal award for a publicly traded recipient.
 
     award:  USASpending result dict
-    market: Finviz data for the resolved ticker (market_cap, price, …)
+    market: Finviz data for the resolved ticker (market_cap, revenue, price, …)
     ctx:    {on_watchlist, insider_flagged, institutions, confidence}
 
     Returns (score capped at 100, human-readable factor list).
@@ -92,115 +145,180 @@ def calc_grant_score(
     score   = 0
     factors: list[str] = []
 
-    amount      = award.get("Award Amount") or 0.0
-    agency      = " ".join(str(award.get(k) or "") for k in
-                           ("Awarding Agency", "Awarding Sub Agency"))
-    description = str(award.get("Description") or "")
-    award_type  = str(award.get("Award Type") or "")
-    cap         = market.get("market_cap")
+    amount  = award.get("Award Amount") or 0.0
+    outlays = award.get("Total Outlays")
+    agency  = " ".join(str(award.get(k) or "") for k in
+                       ("Awarding Agency", "Awarding Sub Agency"))
+    desc    = str(award.get("Description") or "")
+    ctype   = str(award.get("Contract Award Type") or award.get("Award Type") or "").upper()
+    cap     = market.get("market_cap")
+    revenue = market.get("revenue")
+    psc     = _psc_prefix(award)
 
-    blob = f"{description} {award_type}"
-    is_ceiling = bool(_CEILING.search(blob))
+    annual, yrs = annualised_value(award)
+    is_ceiling  = any(k in ctype for k in _CEILING_TYPES)
 
-    # ── Materiality ───────────────────────────────────────────────────────────
-    # An award only moves a stock in proportion to the company's size. A ceiling
-    # is discounted first, because it is permission to spend rather than revenue.
-    effective = amount * 0.35 if is_ceiling else amount
-
-    if cap and cap > 0 and effective > 0:
-        ratio = effective / cap
-        if ratio >= 1.0:
-            score += 45
-            factors.append(f"Award = {ratio:.0%} of ENTIRE market cap 🚀")
-        elif ratio >= 0.50:
-            score += 40
-            factors.append(f"Award = {ratio:.0%} of market cap 🚀")
-        elif ratio >= 0.25:
-            score += 34
-            factors.append(f"Award = {ratio:.0%} of market cap")
-        elif ratio >= 0.10:
-            score += 26
-            factors.append(f"Award = {ratio:.0%} of market cap")
-        elif ratio >= 0.05:
-            score += 18
-            factors.append(f"Award = {ratio:.1%} of market cap")
-        elif ratio >= 0.02:
-            score += 11
-            factors.append(f"Award = {ratio:.1%} of market cap")
-        elif ratio >= 0.01:
-            score += 6
-            factors.append(f"Award = {ratio:.1%} of market cap")
-        elif ratio >= 0.005:
-            score += 3
-            factors.append(f"Award = {ratio:.2%} of market cap")
+    # A ceiling is permission to spend, not money committed. Where outlays are
+    # reported we can see how much of it is genuinely being used instead of
+    # applying a blanket haircut.
+    effective = annual
+    if is_ceiling:
+        used = (outlays / amount) if (outlays and amount) else None
+        if used is not None and used > 0.02:
+            effective = annual * min(1.0, max(used, 0.25))
+            factors.append(f"Ceiling contract, {used:.0%} outlaid to date — "
+                           f"scaled to actual usage")
         else:
-            factors.append(f"Award = {ratio:.2%} of market cap (immaterial)")
+            effective = annual * 0.30
+            factors.append("Ceiling / delivery-order value — largely unexercised, "
+                           "discounted 70%")
+
+    # ── Impact ────────────────────────────────────────────────────────────────
+    # Revenue is the more concrete denominator: it says what share of what this
+    # company actually sells the award represents. Market cap is the fallback
+    # when revenue is unavailable (pre-revenue biotech, missing Finviz data).
+    if yrs and yrs > 1.0:
+        factors.append(f"{_usd(amount)} over {yrs:.1f} years = "
+                       f"**{_usd(annual)}/yr**")
+
+    impact_scored = False
+    if revenue and revenue > 0 and effective > 0:
+        rr = effective / revenue
+        impact_scored = True
+        if rr >= 1.0:
+            score += 40
+            factors.append(f"Annual value = {rr:.1f}× the company's TOTAL revenue 🚀")
+        elif rr >= 0.50:
+            score += 35
+            factors.append(f"Annual value = {rr:.0%} of annual revenue 🚀")
+        elif rr >= 0.25:
+            score += 29
+            factors.append(f"Annual value = {rr:.0%} of annual revenue")
+        elif rr >= 0.10:
+            score += 22
+            factors.append(f"Annual value = {rr:.0%} of annual revenue")
+        elif rr >= 0.05:
+            score += 14
+            factors.append(f"Annual value = {rr:.0%} of annual revenue")
+        elif rr >= 0.02:
+            score += 8
+            factors.append(f"Annual value = {rr:.1%} of annual revenue")
+        elif rr >= 0.01:
+            score += 4
+            factors.append(f"Annual value = {rr:.1%} of annual revenue")
+        else:
+            factors.append(f"Annual value = {rr:.1%} of revenue (immaterial)")
+
+    if not impact_scored and cap and cap > 0 and effective > 0:
+        cr = effective / cap
+        if cr >= 0.50:
+            score += 38
+            factors.append(f"Annual value = {cr:.0%} of market cap 🚀")
+        elif cr >= 0.25:
+            score += 30
+            factors.append(f"Annual value = {cr:.0%} of market cap")
+        elif cr >= 0.10:
+            score += 22
+            factors.append(f"Annual value = {cr:.0%} of market cap")
+        elif cr >= 0.05:
+            score += 14
+            factors.append(f"Annual value = {cr:.1%} of market cap")
+        elif cr >= 0.02:
+            score += 7
+            factors.append(f"Annual value = {cr:.1%} of market cap")
+        else:
+            factors.append(f"Annual value = {cr:.1%} of market cap (immaterial)")
+    elif not impact_scored:
+        factors.append("No revenue or market cap available — impact not assessed ⚠️")
+
+    # ── Novelty ───────────────────────────────────────────────────────────────
+    # The single largest source of noise. USASpending re-surfaces an award every
+    # time it is modified, so a contract signed in 2017 reappears for years. The
+    # market priced that in long ago.
+    new = is_new_award(award, config.GRANT_NEW_AWARD_DAYS)
+    if new is True:
+        score += 20
+        factors.append("New award — period of performance just began ✨")
+    elif new is False:
+        start = award.get("Start Date")
+        factors.append(f"Modification to an existing contract (started {start}) — "
+                       f"not new revenue")
     else:
-        factors.append("Market cap unavailable — materiality not assessed ⚠️")
+        score += 6  # unknown start date; do not punish outright
 
-    # ── Scale ─────────────────────────────────────────────────────────────────
-    if amount >= 500_000_000:
-        score += 10
-        factors.append(f"Very large award ({_usd(amount)})")
-    elif amount >= 100_000_000:
-        score += 7
-        factors.append(f"Large award ({_usd(amount)})")
-    elif amount >= 25_000_000:
-        score += 4
-    elif amount >= 5_000_000:
-        score += 2
-
-    # ── Program ───────────────────────────────────────────────────────────────
+    # ── Programme ─────────────────────────────────────────────────────────────
+    blob = f"{desc} {ctype}"
     if _SBIR_PHASE2.search(blob):
         score += 20
         factors.append("SBIR/STTR Phase II+ — prototype already validated 🔬")
-    elif _ELITE_AGENCY.search(agency):
-        score += 18
-        factors.append("Advanced-research office (DARPA / BARDA / MDA)")
-    elif _STRONG_AGENCY.search(agency):
+    elif psc in _PSC_RD:
+        pts = 16 if _ELITE_AGENCY.search(agency) else 13
+        score += pts
+        factors.append("Research & development contract 🔬"
+                       + (" · advanced-research office" if pts == 16 else ""))
+    elif psc in _PSC_HARDWARE:
         score += 12
+        factors.append("Hardware / systems production")
+    elif _ELITE_AGENCY.search(agency):
+        score += 14
+        factors.append("Advanced-research office (DARPA / BARDA / MDA / IARPA)")
+    elif psc in _PSC_IT:
+        score += 5
+        factors.append("IT services — competitive, low-margin work")
+    elif psc in _PSC_SERVICES:
+        score += 3
+        factors.append("Professional/support services — commodity staffing work")
+    elif _STRONG_AGENCY.search(agency):
+        score += 9
         factors.append("Defense / space / energy / health agency")
-    elif _SBIR_ANY.search(blob):
-        score += 8
-        factors.append("SBIR/STTR programme")
-    elif _WEAK_AGENCY.search(agency):
-        factors.append("Administrative programme — limited technical signal")
     else:
         score += 4
+
+    if _SBIR_ANY.search(blob) and not _SBIR_PHASE2.search(blob):
+        score += 4
+        factors.append("SBIR/STTR programme")
 
     # ── Commitment ────────────────────────────────────────────────────────────
-    is_contract = (award_type.strip().upper() in _CONTRACT_TYPE_CODES
-                   or "CONTRACT" in award_type.upper())
-    if is_ceiling:
-        factors.append("Ceiling/IDIQ value — not committed revenue, discounted 65%")
-    elif is_contract:
+    if not is_ceiling and "DEFINITIVE" in ctype:
         score += 10
         factors.append("Definitive contract — committed dollars")
-    else:
+    elif not is_ceiling and ctype:
+        score += 6
+        factors.append(f"{ctype.title()}")
+    elif not ctype:
         score += 4
-        factors.append("Grant / assistance award")
+
+    # A contract almost fully paid out is history, not news.
+    if outlays and amount and amount > 0:
+        used = outlays / amount
+        if used >= 0.90:
+            score = max(0, score - 8)
+            factors.append(f"{used:.0%} already outlaid — contract nearly complete")
 
     # ── Confluence ────────────────────────────────────────────────────────────
-    # Federal money arriving where insiders were already buying is a stronger
-    # combination than either fact alone.
     if ctx.get("insider_flagged"):
-        score += 8
+        score += 6
         factors.append("SINSI has already flagged insider buying here 🔁")
     if ctx.get("on_watchlist"):
-        score += 4
-        factors.append("On your watchlist ⭐")
-    n_inst = ctx.get("institutions") or 0
-    if n_inst:
         score += 3
-        factors.append(f"Held by {n_inst} TINA-tracked fund(s)")
+        factors.append("On your watchlist ⭐")
+    if ctx.get("institutions"):
+        score += 2
+        factors.append(f"Held by {ctx['institutions']} TINA-tracked fund(s)")
 
     # Prefix resolution is an inference from a subsidiary name, so the award may
-    # belong to a unit rather than move the parent. Discount and say so.
-    if ctx.get("confidence") == "prefix":
-        score = int(score * 0.85)
-        factors.append("Recipient matched via subsidiary name — verify attribution ⚠️")
+    # sit in a unit rather than move the parent.
+    conf = ctx.get("confidence")
+    if conf == "unit":
+        score = int(score * 0.9)
+        factors.append("Recipient is a government operating unit of this company "
+                       "— award may sit in a division ⚠️")
+    elif conf == "lead":
+        score = int(score * 0.75)
+        factors.append("Recipient matched from its leading word only — "
+                       "VERIFY this is the right company ⚠️")
 
-    return min(score, 100), factors
+    return max(0, min(score, 100)), factors
 
 
 def _usd(v: float) -> str:

@@ -98,6 +98,9 @@ _AMBIGUOUS_LEAD = {
     "STANDARD", "SUPERIOR", "PIONEER", "SUMMIT", "SIERRA", "CASCADE",
     "FRONTIER", "LIBERTY", "PATRIOT", "EAGLE", "FALCON", "PHOENIX",
     "FERMI", "TRIAD", "MISSION", "ALLIANCE", "COMMUNITY", "REGIONAL",
+    # Added from observed false positives on live award data.
+    "DIXIE", "PRUDENTIAL", "CITIZENS", "GRANITE", "POLARIS", "COMPASS",
+    "SUMMIT", "HORIZON", "MERIDIAN", "CARDINAL", "KEYSTONE", "EMPIRE",
 }
 
 _LEGAL_TAIL = re.compile(
@@ -129,12 +132,39 @@ def is_never_public(name: str) -> bool:
     return bool(_NEVER_PUBLIC.search(n) or _JOINT_VENTURE.match(n.strip()))
 
 
+def _stem_is_distinctive(tokens: list[str]) -> bool:
+    """
+    Is this shortened name specific enough to identify one company?
+
+    Whether a match came from peeling unit words or from the leading word turns
+    out not to be the thing that separates right from wrong. What separates them
+    is whether the remaining stem is a distinctive company name or an ordinary
+    English word that happens to also be one. "ACCENTURE" and "INFLEQTION"
+    identify a company; "GAP", "DIXIE" and "SUMMIT" do not, and matched Gap Inc
+    and Dixie Group against unrelated federal contractors in live sampling.
+
+    Multi-word stems ("LOCKHEED MARTIN") are inherently specific and pass.
+    """
+    if len(tokens) > 1:
+        return True
+    if not tokens:
+        return False
+    stem = tokens[0]
+    return len(stem) >= 5 and stem not in _AMBIGUOUS_LEAD and stem not in _UNIT_WORDS
+
+
 def resolve(name: str) -> tuple[str | None, str]:
     """
     Resolve a federal award recipient to a ticker.
 
-    Returns (ticker, confidence) where confidence is "exact", "prefix", or
-    "none". Callers should treat "none" as untradeable and drop the award.
+    Returns (ticker, confidence) where confidence is one of:
+
+      "exact"  the recipient name matched a listed company outright
+      "unit"   a government operating unit whose parent name is intact
+               ("ACCENTURE FEDERAL SERVICES LLC" → ACN) — reliable
+      "lead"   inferred from the leading word alone — an informed guess that
+               collides with ordinary words, so callers gate it harder
+      "none"   untradeable; the award should be dropped
     """
     if not name or is_never_public(name):
         return None, "none"
@@ -159,8 +189,12 @@ def resolve(name: str) -> tuple[str | None, str]:
             break
         tokens = tokens[:-1]
         cand = nt._normalise(" ".join(tokens))
-        if cand and cand in index:
-            return index[cand], "prefix"
+        if cand and cand in index and _stem_is_distinctive(tokens):
+            # "unit": the name was <PARENT> followed by government-unit words,
+            # so what remains is the parent's actual name. Reliable — every
+            # match of this shape in live sampling was correct (ACCENTURE
+            # FEDERAL SERVICES, AMGEN USA, FLUOR MARINE PROPULSION).
+            return index[cand], "unit"
 
     # 3. Last resort: the leading token alone, for cases like
     #    "ORACLE HEALTH GOVERNMENT SERVICES" → ORCL.
@@ -171,15 +205,15 @@ def resolve(name: str) -> tuple[str | None, str]:
     #    would be confidently wrong. Live sampling produced exactly this —
     #    "SOUTHERN OHIO CLEANUP" → Southern Company, "EASTERN AIR EXPRESS" →
     #    Eastern Co, "NORTHERN CALIFORNIA INSTITUTE" → Northern Trust.
-    if (
-        tokens
-        and len(tokens[0]) >= 5
-        and tokens[0] not in _UNIT_WORDS
-        and tokens[0] not in _AMBIGUOUS_LEAD
-    ):
+    if tokens and _stem_is_distinctive(tokens[:1]):
         cand = nt._normalise(tokens[0])
         if cand and cand in index:
-            return index[cand], "prefix"
+            # "lead": inferred from the first word alone. Much weaker than
+            # "unit" — a company name that happens to start with an ordinary
+            # word collides easily, and live sampling produced GAP SOLUTIONS →
+            # Gap Inc, DIXIE MARINE → Dixie Group, PRUDENTIAL PROTECTIVE
+            # SERVICES → Prudential plc. Callers hold these to a higher bar.
+            return index[cand], "lead"
 
     return None, "none"
 

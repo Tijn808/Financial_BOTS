@@ -27,7 +27,7 @@ import discord_bot
 import state as st
 import tina_bridge
 from data import performance, recipient
-from data.grant_score import calc_grant_score
+from data.grant_score import calc_grant_score, is_facility_operation
 from data.market import get_market_data
 
 _API_URL = "https://api.usaspending.gov/api/v2/search/spending_by_award/"
@@ -43,15 +43,24 @@ _FIELDS = [
     "Awarding Agency", "Awarding Sub Agency",
     "Award Type", "Description", "Start Date",
     "generated_internal_id",
+    # Added for scoring. Each one corrects a way the headline Award Amount
+    # misleads: End Date lets it be annualised, Total Outlays shows how much is
+    # genuinely being spent, Contract Award Type identifies unexercised
+    # ceilings, and PSC/NAICS say what is actually being bought.
+    "End Date", "Total Outlays", "Contract Award Type", "PSC", "NAICS",
 ]
 
 
-def _query(start_date: str, end_date: str, type_codes: list[str], page: int = 1) -> list[dict]:
+def _query(start_date: str, end_date: str, type_codes: list[str], page: int = 1,
+           lower: float | None = None, upper: float | None = None) -> list[dict]:
+    amounts: dict = {"lower_bound": lower if lower is not None else config.GRANT_MIN_AWARD_USD}
+    if upper is not None:
+        amounts["upper_bound"] = upper
     payload = {
         "filters": {
             "time_period": [{"start_date": start_date, "end_date": end_date}],
             "award_type_codes": type_codes,
-            "award_amounts": [{"lower_bound": config.GRANT_MIN_AWARD_USD}],
+            "award_amounts": [amounts],
         },
         "fields": _FIELDS,
         "sort": "Award Amount",
@@ -90,21 +99,37 @@ def _watchlist_tickers() -> set[str]:
 
 
 def _fetch_awards() -> list[dict]:
+    """
+    Pull recent awards across every size band.
+
+    Banding matters more than it looks. A single amount-sorted query returns the
+    biggest awards first, which are overwhelmingly mega-cap primes and lab
+    operators; the small awards that are transformative for small companies sit
+    far below any reasonable page limit and were never fetched at all.
+    """
     end   = datetime.now(timezone.utc).date()
     start = end - timedelta(days=config.GRANT_LOOKBACK_DAYS)
 
     results: list[dict] = []
+    seen_ids: set[str] = set()
+
     for label, types in (("contracts", _CONTRACT_TYPES), ("grants", _GRANT_TYPES)):
-        for page in range(1, config.GRANT_PAGES + 1):
-            try:
-                batch = _query(start.isoformat(), end.isoformat(), types, page)
-            except Exception as e:
-                print(f"  [grants] USASpending {label} p{page} fetch failed: {e}")
-                break
-            results.extend(batch)
-            time.sleep(0.4)
-            if len(batch) < 100:
-                break  # last page
+        for lower, upper in config.GRANT_BANDS:
+            for page in range(1, config.GRANT_PAGES + 1):
+                try:
+                    batch = _query(start.isoformat(), end.isoformat(), types,
+                                   page, lower, upper)
+                except Exception as e:
+                    print(f"  [grants] {label} band {lower:,.0f}+ p{page} failed: {e}")
+                    break
+                for r in batch:
+                    aid = r.get("Award ID")
+                    if aid and aid not in seen_ids:
+                        seen_ids.add(aid)
+                        results.append(r)
+                time.sleep(0.3)
+                if len(batch) < 100:
+                    break
     return results
 
 
@@ -136,10 +161,17 @@ def run(state: dict) -> None:
     # tradeable, and it costs nothing but a local index lookup.
     resolved = recipient.resolve_many([r.get("Recipient Name") or "" for r in new_awards])
 
-    tradeable, dropped = [], 0
+    tradeable, dropped, mo_dropped = [], 0, 0
     for award in new_awards:
         name = award.get("Recipient Name") or ""
         hit  = resolved.get(name)
+        # PSC "M" is operation of a government-owned site. The recipient may be
+        # a real listed company, but the award is that site's operating budget,
+        # not company revenue — scoring it against market cap is meaningless.
+        # This catches M&O contracts by what was bought rather than by name.
+        if hit and is_facility_operation(award):
+            mo_dropped += 1
+            continue
         if hit:
             award["_ticker"], award["_confidence"] = hit
             tradeable.append(award)
@@ -150,7 +182,8 @@ def run(state: dict) -> None:
             tradeable.append(award)
 
     print(f"  [grants] {len(new_awards)} new awards · {len(tradeable)} to listed "
-          f"companies · {dropped} untradeable (labs/universities/private)")
+          f"companies · {dropped} untradeable (labs/universities/private)"
+          + (f" · {mo_dropped} facility-operation (M&O)" if mo_dropped else ""))
 
     if not tradeable:
         for r in new_awards:
@@ -172,7 +205,10 @@ def run(state: dict) -> None:
             passthrough.append(award)
             continue
         prev = best_by_ticker.get(tk)
-        if prev is None or (award.get("Award Amount") or 0) > (prev.get("Award Amount") or 0):
+        # Ranked on annualised value, not headline dollars: a $2B award running
+        # to 2050 is worth less per year than a $300M three-year contract, and
+        # the headline figure would have picked the wrong one.
+        if prev is None or _rank(award) > _rank(prev):
             best_by_ticker[tk] = award
 
     superseded = len(tradeable) - len(best_by_ticker) - len(passthrough)
@@ -187,17 +223,27 @@ def run(state: dict) -> None:
             seen.append(aid)
             seen_set.add(aid)
 
-    for award in list(best_by_ticker.values()) + passthrough:
+    # Best-first, so the market-data budget is spent on the awards most likely
+    # to matter rather than on whatever the API happened to return first.
+    ordered = sorted(list(best_by_ticker.values()) + passthrough, key=_rank, reverse=True)
+    lookups_left = config.GRANT_MARKET_LOOKUPS
+
+    for award in ordered:
         award_id = award.get("Award ID", "")
         ticker   = award.get("_ticker")
 
         market = {}
         if ticker:
             if ticker not in market_cache:
+                if lookups_left <= 0:
+                    print(f"    → Market-data budget spent; deferring {ticker} "
+                          f"to next cycle")
+                    continue  # leave unseen so it is retried
                 try:
                     market_cache[ticker] = get_market_data(ticker)
                 except Exception:
                     market_cache[ticker] = {}
+                lookups_left -= 1
                 time.sleep(1.1)  # Finviz courtesy delay
             market = market_cache[ticker]
 
@@ -215,8 +261,11 @@ def run(state: dict) -> None:
 
         score, factors = calc_grant_score(award, market, ctx)
 
-        if score < config.GRANT_MIN_SCORE:
-            print(f"    → Skip (score {score}): {ticker or '?'} "
+        gate = (config.GRANT_MIN_SCORE_LEAD
+                if award.get("_confidence") == "lead"
+                else config.GRANT_MIN_SCORE)
+        if score < gate:
+            print(f"    → Skip (score {score} < {gate}): {ticker or '?'} "
                   f"{award.get('Recipient Name')} ${award.get('Award Amount', 0):,.0f}")
             seen.append(award_id)
             seen_set.add(award_id)
@@ -255,6 +304,12 @@ def run(state: dict) -> None:
             print(f"  [grants] Failed to post {award_id}: {e}")
 
     _trim(state, seen)
+
+
+def _rank(award: dict) -> float:
+    """Annualised value, used to pick one award per company per cycle."""
+    from data.grant_score import annualised_value
+    return annualised_value(award)[0]
 
 
 def _cooldown_ok(state: dict, ticker: str | None, score: int) -> tuple[bool, str]:

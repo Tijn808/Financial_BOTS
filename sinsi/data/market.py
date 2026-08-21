@@ -116,6 +116,11 @@ _MARKET_DATA_FIELDS = [
     "avg_volume", "price", "market_cap", "sector", "industry",
     "rel_volume", "volume", "perf_week", "perf_month", "perf_quarter",
     "week_52_high", "week_52_low", "atr",
+    # Trailing-twelve-month revenue. Used by the federal award scorer: an award
+    # measured against what a company actually sells per year is far more
+    # concrete than one measured against its market cap, which moves with
+    # sentiment and multiple.
+    "revenue",
 ]
 
 
@@ -167,6 +172,7 @@ def get_market_data(ticker: str) -> dict:
             "week_52_high":      _num(stats.get("52W High")),
             "week_52_low":       _num(stats.get("52W Low")),
             "atr":               _num(stats.get("ATR")),
+            "revenue":           _shares(stats.get("Sales")),
         }
         for field, value in fresh.items():
             _mkt_cache_set(ticker, field, value)  # core client applies per-field TTL

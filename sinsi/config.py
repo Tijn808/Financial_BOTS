@@ -125,7 +125,25 @@ LOOKBACK_DAYS = 7     # how far back to look for new filings on first run
 GRANT_MIN_AWARD_USD   = 1_000_000
 GRANT_MIN_SCORE       = 40     # 40–55: notable, 55–70: strong, 70+: exceptional
 GRANT_LOOKBACK_DAYS   = 7
-GRANT_PAGES           = 3      # pages of 100 pulled per award-type group
+
+# Awards are pulled in SIZE BANDS rather than as one list sorted by amount.
+# Sorting purely by size and taking the first N pages means the scanner never
+# sees anything below the cut: measured live, a 3-page pull bottomed out at
+# $202M, so every award smaller than that was invisible. That is precisely the
+# wrong blind spot — a $6M contract at a $40M-cap company is the signal this
+# scanner exists to find, while a $202M award at a mega-cap is noise.
+# Each band gets its own pagination budget so small awards are always covered.
+GRANT_BANDS = [
+    (2_000_000,    10_000_000),
+    (10_000_000,   50_000_000),
+    (50_000_000,   250_000_000),
+    (250_000_000,  None),
+]
+GRANT_PAGES           = 2      # pages of 100 per band per award-type group
+
+# Market data is fetched only for awards that survive resolution, best-first.
+# Caps the Finviz calls one cycle can make.
+GRANT_MARKET_LOOKUPS  = 40
 
 # Only alert on awards to listed companies. Everything else is untradeable, and
 # it is the overwhelming majority of federal spending. Turn off to see the raw
@@ -137,3 +155,14 @@ GRANT_PUBLIC_ONLY     = True
 # company and stay quiet afterwards unless a materially better award lands.
 GRANT_TICKER_COOLDOWN_DAYS = 7
 GRANT_ESCALATION_POINTS    = 10   # re-alert early only if this much higher-scoring
+
+# USASpending re-surfaces an award every time it is modified, so a contract
+# signed years ago keeps reappearing. Only awards whose period of performance
+# began within this window count as genuinely new revenue.
+GRANT_NEW_AWARD_DAYS = 120
+
+# Recipients matched only from a leading word ("lead" confidence) are informed
+# guesses, not facts — live sampling produced GAP SOLUTIONS -> Gap Inc and
+# DIXIE MARINE -> Dixie Group. They must clear a higher bar before they are
+# worth your time verifying.
+GRANT_MIN_SCORE_LEAD = 60
