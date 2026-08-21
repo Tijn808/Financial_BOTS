@@ -56,9 +56,12 @@ def _query(start_date: str, end_date: str, type_codes: list[str], page: int = 1,
     amounts: dict = {"lower_bound": lower if lower is not None else config.GRANT_MIN_AWARD_USD}
     if upper is not None:
         amounts["upper_bound"] = upper
+    period: dict = {"start_date": start_date, "end_date": end_date}
+    if config.GRANT_SIGNED_ONLY:
+        period["date_type"] = "date_signed"
     payload = {
         "filters": {
-            "time_period": [{"start_date": start_date, "end_date": end_date}],
+            "time_period": [period],
             "award_type_codes": type_codes,
             "award_amounts": [amounts],
         },
@@ -161,10 +164,17 @@ def run(state: dict) -> None:
     # tradeable, and it costs nothing but a local index lookup.
     resolved = recipient.resolve_many([r.get("Recipient Name") or "" for r in new_awards])
 
-    tradeable, dropped, mo_dropped = [], 0, 0
+    tradeable, dropped, mo_dropped, stale = [], 0, 0, 0
     for award in new_awards:
         name = award.get("Recipient Name") or ""
         hit  = resolved.get(name)
+        # Drop amendments to long-running contracts. These dominate the feed —
+        # only ~4% of awards USASpending returns have actually just begun — and
+        # a 2018 contract resurfacing now is not news. Genuinely transformative
+        # modifications survive via _survives_age_cut().
+        if hit and _is_stale(award) and not _survives_age_cut(award, hit[0]):
+            stale += 1
+            continue
         # PSC "M" is operation of a government-owned site. The recipient may be
         # a real listed company, but the award is that site's operating budget,
         # not company revenue — scoring it against market cap is meaningless.
@@ -183,7 +193,8 @@ def run(state: dict) -> None:
 
     print(f"  [grants] {len(new_awards)} new awards · {len(tradeable)} to listed "
           f"companies · {dropped} untradeable (labs/universities/private)"
-          + (f" · {mo_dropped} facility-operation (M&O)" if mo_dropped else ""))
+          + (f" · {mo_dropped} facility-operation (M&O)" if mo_dropped else "")
+          + (f" · {stale} stale (old contract amendments)" if stale else ""))
 
     if not tradeable:
         for r in new_awards:
@@ -304,6 +315,39 @@ def run(state: dict) -> None:
             print(f"  [grants] Failed to post {award_id}: {e}")
 
     _trim(state, seen)
+
+
+def _is_stale(award: dict) -> bool:
+    """Was the underlying contract signed longer ago than we care about?"""
+    from datetime import date
+    s = award.get("Start Date")
+    if not s:
+        return False   # unknown age — judge it on its merits rather than drop it
+    try:
+        return (date.today() - date.fromisoformat(s)).days > config.GRANT_MAX_CONTRACT_AGE_DAYS
+    except (ValueError, TypeError):
+        return False
+
+
+def _survives_age_cut(award: dict, ticker: str) -> bool:
+    """
+    Let a stale contract through only if it is transformative for the recipient.
+
+    Uses the recipient's revenue, which means one extra market lookup for the
+    handful of stale awards that are large enough to be worth checking. The
+    cheap absolute test first avoids doing that for the vast majority.
+    """
+    from data.grant_score import annualised_value
+    annual, _ = annualised_value(award)
+    if annual < 5_000_000:
+        return False
+    try:
+        rev = get_market_data(ticker).get("revenue")
+    except Exception:
+        return False
+    if not rev or rev <= 0:
+        return False
+    return (annual / rev) >= config.GRANT_STALE_OVERRIDE_REV
 
 
 def _rank(award: dict) -> float:

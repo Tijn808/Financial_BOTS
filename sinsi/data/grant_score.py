@@ -258,9 +258,22 @@ def calc_grant_score(
         quality += 20
         factors.append("New award — period of performance just began ✨")
     elif new is False:
+        # Say plainly why an old contract is on screen at all. Amendments to
+        # contracts older than GRANT_MAX_CONTRACT_AGE_DAYS are normally dropped
+        # by the scanner; the ones that appear did so because their size cleared
+        # the override, and the card should not leave that looking like a bug.
         start = award.get("Start Date")
-        factors.append(f"Modification to an existing contract (started {start}) — "
-                       f"not new revenue")
+        from datetime import date as _d
+        age_note = ""
+        try:
+            yrs_old = (_d.today() - _d.fromisoformat(start)).days / 365.25
+            if yrs_old >= config.GRANT_MAX_CONTRACT_AGE_DAYS / 365.25:
+                age_note = (f" — shown despite the {yrs_old:.0f}-year-old contract "
+                            f"because of its size")
+        except (ValueError, TypeError):
+            pass
+        factors.append(f"Modification to an existing contract (started {start}), "
+                       f"not new revenue{age_note}")
     else:
         quality += 6  # unknown start date; do not punish outright
 

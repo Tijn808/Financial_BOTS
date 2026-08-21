@@ -167,6 +167,25 @@ GRANT_ESCALATION_POINTS    = 10   # re-alert early only if this much higher-scor
 # began within this window count as genuinely new revenue.
 GRANT_NEW_AWARD_DAYS = 120
 
+# How stale an underlying contract may be before its modifications are dropped.
+# Without this the scanner posts amendments to contracts signed years ago —
+# a 2018 contract resurfacing in 2026 reads as old news however large it is.
+GRANT_MAX_CONTRACT_AGE_DAYS = 730     # 2 years
+
+# ...unless the award is genuinely transformative. A modification worth more
+# than this share of the recipient's annual revenue is real news regardless of
+# when the underlying contract was signed, so it survives the age cut.
+GRANT_STALE_OVERRIDE_REV = 0.25
+
+# Ask USASpending for contracts SIGNED in the window rather than any contract
+# TOUCHED in it. date_signed removes stale amendments at the source: with the
+# default filter every one of the top 20 rows was a contract started over a year
+# ago; with date_signed, none were.
+# Note this is very restrictive on its own — measured over 30 days it yielded no
+# award to a listed company worth more than 1% of that company's revenue — so it
+# runs alongside the normal pass rather than replacing it.
+GRANT_SIGNED_ONLY = False
+
 # Recipients matched only from a leading word ("lead" confidence) are informed
 # guesses, not facts — live sampling produced GAP SOLUTIONS -> Gap Inc and
 # DIXIE MARINE -> Dixie Group. They must clear a higher bar before they are
