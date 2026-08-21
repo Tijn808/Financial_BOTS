@@ -16,6 +16,7 @@ In practice step 3 kills most filings (grants, exercises, tiny buys), so
 Finviz is called very rarely — roughly 1–3 times per hour on a busy filing day.
 """
 
+import copy
 import json
 import time
 from pathlib import Path
@@ -23,9 +24,9 @@ from pathlib import Path
 import config
 import state as st
 from alerts import InsiderBuyAlert
-from data import edgar
+from data import accumulation, edgar, performance
 from data.market import calc_squeeze_score, get_borrow_rate, get_market_data
-from data.score import calc_insider_score
+from data.score import calc_insider_score, share_basis_is_consistent
 
 FILTERS_FILE    = Path("filters.json")
 DAILY_LOG_FILE  = Path("daily_log.json")
@@ -233,31 +234,48 @@ def run(state: dict) -> None:
     new = [f for f in feed if not st.is_seen(state, f["accession"])]
     print(f"  [discovery] Feed: {len(feed)} entries, {len(new)} new")
 
-    for entry in new:
-        st.mark_seen(state, entry["accession"])
+    # Backfill budget for this cycle, shared across all candidates — see
+    # config.ACCUM_SEED_PER_CYCLE. Discovery sees the whole EDGAR feed, so an
+    # unbudgeted backfill here is the fastest way to earn an HTTP 429.
+    seed_budget = config.ACCUM_SEED_PER_CYCLE
 
+    for entry in new:
         cik = entry["cik"]
         if not cik:
+            st.mark_seen(state, entry["accession"])
             continue
 
         # ── Stage 1: fetch + parse XML ─────────────────────────────────────
+        # Nothing is marked seen until the filing has actually been read. Marking
+        # first means a single EDGAR 429 silently discards the filing forever,
+        # because the next cycle treats it as already handled.
         try:
             filings = edgar.fetch_recent_form4s(cik, lookback_days=3)
+        except edgar.RateLimited:
+            print("  [discovery] EDGAR rate-limited; pausing feed until next cycle")
+            return
         except Exception:
             continue
 
         filing = next((f for f in filings if f["accession"] == entry["accession"]), None)
         if not filing:
-            # Filing too old or wrong type; skip
+            # Filing too old or wrong type — genuinely nothing to come back for.
+            st.mark_seen(state, entry["accession"])
             continue
 
         try:
             details = edgar.fetch_form4_details(cik, filing["accession"], filing["primary_doc"])
+        except edgar.RateLimited:
+            print("  [discovery] EDGAR rate-limited; pausing feed until next cycle")
+            return
         except Exception:
             continue
 
         if not details:
+            st.mark_seen(state, entry["accession"])
             continue
+
+        st.mark_seen(state, entry["accession"])
 
         ticker = details.get("ticker") or ""
         if not ticker:
@@ -268,13 +286,47 @@ def run(state: dict) -> None:
             print(f"  [discovery] {ticker} — skipped (role: {details.get('role', '?')})")
             continue
 
+        # Record to the ledger before filtering. Discovery is the only path that
+        # sees stocks outside the watchlist, so if it drops small buys silently
+        # they never accumulate and no repeat pattern can ever emerge for them.
+        accumulation.record_filing(state, cik, details, filing)
+
+        min_buy_value = filters.get("min_buy_value", config.MIN_BUY_VALUE_USD)
+
         # Filter: at least one qualifying transaction (absolute floor only)
         qualifying_txns = [
             t for t in details["transactions"]
             if t["code"] == "P"
             and t["acquired"]
-            and t["value"] >= filters.get("min_buy_value", config.MIN_BUY_VALUE_USD)
+            and t["value"] >= min_buy_value
         ]
+
+        # Cumulative bypass — same reasoning as the watchlist scanner: an insider
+        # buying steadily below the floor is the pattern the floor was hiding.
+        # Checked against the ledger we already have, so it costs no extra call.
+        bypassed_floor = False
+        if not qualifying_txns:
+            prior = accumulation.summarise(
+                accumulation.get_history(
+                    state, cik, details["owner_name"], config.ACCUM_WINDOW_DAYS
+                )
+            )
+            if (
+                prior.get("buy_days", 0) >= config.ACCUM_MIN_BUY_DAYS
+                and prior.get("total_value", 0) >= config.ACCUM_BYPASS_MIN_USD
+            ):
+                qualifying_txns = [
+                    t for t in details["transactions"]
+                    if t["code"] == "P" and t["acquired"] and (t["value"] or 0) > 0
+                ]
+                if qualifying_txns:
+                    bypassed_floor = True
+                    print(
+                        f"  [discovery] {ticker} — under floor but cumulative "
+                        f"${prior['total_value']:,.0f} over {prior['buy_days']} "
+                        f"buy days; continuing"
+                    )
+
         if not qualifying_txns:
             codes = [t["code"] for t in details["transactions"]]
             print(f"  [discovery] {ticker} — skipped (no qualifying buy, codes: {codes})")
@@ -287,6 +339,16 @@ def run(state: dict) -> None:
             continue
 
         best_txn = max(qualifying_txns, key=lambda t: t["value"])
+
+        # Share-basis check: for ADR issuers the Form 4 counts ordinary shares
+        # while Finviz reports ADS terms, so the cap/float screens above were
+        # applied to figures that do not describe the same security. Rather than
+        # silently include or exclude on bad numbers, drop the candidate — the
+        # whole point of discovery is a size-filtered universe.
+        if not share_basis_is_consistent(best_txn, market):
+            print(f"  [discovery] {ticker} — skipped (share basis disagrees with "
+                  f"market data, likely ADR/ordinary shares)")
+            continue
 
         if not passes:
             cap   = market.get("market_cap")
@@ -313,9 +375,58 @@ def run(state: dict) -> None:
         if not passes:
             continue
 
+        # ── Insider history ────────────────────────────────────────────────
+        # Backfilled here rather than earlier in the pipeline: by this point the
+        # filing has already survived the role and market-cap filters, so only a
+        # handful of companies per cycle reach it. Seeding every entry in the
+        # raw EDGAR feed would cost hundreds of requests an hour for nothing.
+        if not accumulation.is_seeded(state, cik) and seed_budget > 0:
+            n = accumulation.seed_company(
+                state, cik, config.ACCUM_SEED_DAYS, max_filings=120
+            )
+            seed_budget -= 1
+            if n:
+                print(f"  [discovery] {ticker} — seeded {n} historical buy(s)")
+
+        stats = accumulation.summarise(
+            accumulation.get_history(
+                state, cik, details["owner_name"], config.ACCUM_WINDOW_DAYS
+            ),
+            current_price=market.get("price"),
+        )
+
+        # Cluster view over the same ledger — distinct people, not filings.
+        cluster = accumulation.get_issuer_cluster(
+            state, cik, config.CLUSTER_WINDOW_DAYS, market.get("price")
+        )
+        cluster_span = accumulation.cluster_span_days(cluster)
+
         # ── Significance score ─────────────────────────────────────────────
-        score, sig_factors = calc_insider_score(best_txn, details, market)
+        score, sig_factors = calc_insider_score(
+            best_txn, details, market, stats, cluster, cluster_span
+        )
         min_score = filters.get("min_score", config.MIN_SIGNIFICANCE_SCORE)
+
+        # Rate-limit only alerts that exist *because of* accumulation. A buy
+        # that clears the gate on its own merits is never suppressed. Standing
+        # alone means clearing BOTH the dollar floor and the score gate unaided —
+        # see the matching note in scanners/form4.py.
+        base_score, _ = calc_insider_score(best_txn, details, market)
+        if score >= min_score and (bypassed_floor or base_score < min_score):
+            allowed, reason = accumulation.should_alert_accumulation(
+                state, cik, details["owner_name"], stats, best_txn["value"],
+                config.ACCUM_COOLDOWN_DAYS,
+                config.ACCUM_ESCALATION_MULT,
+                config.ACCUM_ESCALATION_SPIKE,
+            )
+            if not allowed:
+                print(f"  [discovery] {ticker} — accumulation suppressed ({reason})")
+                continue
+            print(f"  [discovery] {ticker} — accumulation alert ({reason})")
+            accumulation.mark_accumulation_alerted(
+                state, cik, details["owner_name"], stats
+            )
+
         if score < min_score and not is_director_special:
             print(f"  [discovery] {ticker} — near miss (score {score} < {min_score}, role: {details.get('role', '?')}, buy: ${best_txn['value']:,.0f})")
             _append_daily("near_misses", {
@@ -371,8 +482,27 @@ def run(state: dict) -> None:
             squeeze_score   = squeeze_score if squeeze_score >= 30 else None,
             squeeze_factors = squeeze_factors,
             borrow_rate     = borrow_rate,
+            accum_stats     = stats,
+            is_cluster      = len(cluster) >= config.CLUSTER_MIN_INSIDERS,
+            cluster_buys    = [c for c in cluster
+                               if c["owner_key"] != accumulation.owner_key(details["owner_name"])],
+            cluster_span    = cluster_span,
             is_director_special = is_director_special,
             is_discovery        = True,
+            prior_flag          = copy.deepcopy(performance.get_flag(state, ticker) or {}),
         )
         alert.post()
+
+        kind = ("director" if is_director_special
+                else "cluster" if alert.is_cluster
+                else "accumulation" if alert.is_accumulating()
+                else "discovery")
+        first = performance.record_flag(
+            state, ticker, market.get("price"), score, kind,
+            insider=details.get("owner_name", ""), company=details.get("company", ticker),
+        )
+        if first:
+            px = market.get("price")
+            print(f"  [discovery] First flag for {ticker}"
+                  + (f" at ${px:.2f}" if px else " (price unavailable)"))
         time.sleep(1)

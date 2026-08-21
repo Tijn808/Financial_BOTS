@@ -24,16 +24,79 @@ HEADERS = {
 _LAST_REQUEST = 0.0
 _MIN_INTERVAL = 0.12  # stay well under EDGAR's 10 req/s limit
 
+# EDGAR answers sustained bulk fetching with HTTP 429 and a block that lasts
+# minutes, not seconds. Without handling it, the first 429 in a cycle turns into
+# a cascade: every subsequent parse returns None and the scanners treat the
+# filings as unreadable rather than as "come back later".
+_RETRY_STATUSES   = {429, 502, 503, 504}
+_MAX_RETRIES      = 3
+_BACKOFF_BASE     = 2.0   # seconds; doubles per attempt
+
+# Once EDGAR starts refusing, every further request in the same cycle just
+# extends the block. After a 429 we hold off entirely until this timestamp.
+_COOLDOWN_UNTIL   = 0.0
+_COOLDOWN_SECONDS = 60.0
+
+
+class RateLimited(Exception):
+    """EDGAR is rate-limiting us; the caller should retry on a later cycle."""
+
+
+def in_cooldown() -> bool:
+    """True while we are deliberately backing off from EDGAR."""
+    return time.time() < _COOLDOWN_UNTIL
+
 
 def _get(url: str, **kwargs) -> requests.Response:
-    global _LAST_REQUEST
-    elapsed = time.time() - _LAST_REQUEST
-    if elapsed < _MIN_INTERVAL:
-        time.sleep(_MIN_INTERVAL - elapsed)
-    resp = requests.get(url, headers=HEADERS, timeout=15, **kwargs)
-    resp.raise_for_status()
-    _LAST_REQUEST = time.time()
-    return resp
+    global _LAST_REQUEST, _COOLDOWN_UNTIL
+
+    if in_cooldown():
+        raise RateLimited(
+            f"EDGAR cooldown active for another "
+            f"{_COOLDOWN_UNTIL - time.time():.0f}s"
+        )
+
+    last_exc: Exception | None = None
+
+    for attempt in range(_MAX_RETRIES):
+        elapsed = time.time() - _LAST_REQUEST
+        if elapsed < _MIN_INTERVAL:
+            time.sleep(_MIN_INTERVAL - elapsed)
+
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=15, **kwargs)
+        except requests.RequestException as e:
+            last_exc = e
+            time.sleep(_BACKOFF_BASE * (2 ** attempt))
+            continue
+
+        _LAST_REQUEST = time.time()
+
+        if resp.status_code in _RETRY_STATUSES:
+            if resp.status_code == 429:
+                # Respect Retry-After when EDGAR sends one.
+                wait = _BACKOFF_BASE * (2 ** attempt)
+                try:
+                    wait = max(wait, float(resp.headers.get("Retry-After", 0)))
+                except (TypeError, ValueError):
+                    pass
+                if attempt == _MAX_RETRIES - 1:
+                    _COOLDOWN_UNTIL = time.time() + _COOLDOWN_SECONDS
+                    raise RateLimited(
+                        f"EDGAR returned 429 after {_MAX_RETRIES} attempts; "
+                        f"backing off {_COOLDOWN_SECONDS:.0f}s"
+                    )
+                time.sleep(wait)
+                continue
+            time.sleep(_BACKOFF_BASE * (2 ** attempt))
+            continue
+
+        resp.raise_for_status()
+        return resp
+
+    if last_exc:
+        raise last_exc
+    raise RateLimited("EDGAR request failed after retries")
 
 
 # ── Ticker / CIK resolution ────────────────────────────────────────────────────
@@ -130,6 +193,14 @@ def fetch_form4_details(cik: str, accession: str, primary_doc: str) -> dict | No
     )
     try:
         xml_text = _get(url).text
+    except RateLimited:
+        # Propagate: "come back later" is a different fact from "this filing is
+        # unreadable", and callers must not mark the filing as handled.
+        raise
+    except Exception:
+        return None
+
+    try:
         return _parse_form4_xml(xml_text)
     except Exception:
         return None

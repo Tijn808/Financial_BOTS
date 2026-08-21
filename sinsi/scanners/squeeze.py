@@ -35,6 +35,12 @@ def _scan_ticker(ticker: str, state: dict) -> None:
     market      = get_market_data(ticker)
     borrow_rate = get_borrow_rate(ticker)
 
+    # This scanner already fetches fresh prices for every watchlist ticker each
+    # cycle, so it is the cheapest place to keep flag peak/low current. No-op for
+    # tickers that have never been flagged.
+    from data import performance
+    performance.update_price(state, ticker, market.get("price"))
+
     if not market:
         print(f"  [squeeze] No market data for {ticker}")
         return

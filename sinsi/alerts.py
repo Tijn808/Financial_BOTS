@@ -38,6 +38,15 @@ class InsiderBuyAlert:
     is_cluster:      bool         = False
     cluster_buys:    list[dict]   = field(default_factory=list)
 
+    # Repeat-buy history for THIS insider at THIS issuer — accumulation.summarise()
+    # output. Distinct from cluster_buys, which is several insiders in one window.
+    accum_stats:     dict         = field(default_factory=dict)
+    cluster_span:    int          = 0
+
+    # Prior-flag record for this ticker (data/performance.get_flag output), set
+    # when SINSI has called this name before. Empty on a first flag.
+    prior_flag:      dict         = field(default_factory=dict)
+
     # ── Source flags ───────────────────────────────────────────────────────────
     is_director_special: bool = False
     is_discovery:        bool = False
@@ -58,9 +67,21 @@ class InsiderBuyAlert:
         shares      = self.txn.get("shares")      or 0
         pos_before  = owned_after - shares
 
-        if pos_before > 0:
-            pct = shares / pos_before
-            parts.append(f"+{pct:.0%} position")
+        # Mirror the score's framing: when the insider has been accumulating,
+        # the meaningful position change is the one across the whole window, not
+        # this single instalment. Showing "+0% position" next to a 40-day
+        # campaign would contradict the score the card is explaining.
+        pct_txn = (shares / pos_before) if pos_before > 0 else 0.0
+        pct_win = 0.0
+        pos_start  = self.accum_stats.get("position_before_window") or 0
+        shares_cum = self.accum_stats.get("total_shares") or 0
+        if pos_start > 0 and shares_cum > 0:
+            pct_win = shares_cum / pos_start
+
+        if pos_before > 0 or pct_win > 0:
+            pct = max(pct_txn, pct_win)
+            suffix = " (window)" if pct_win > pct_txn else ""
+            parts.append(f"+{pct:.0%} position{suffix}")
         elif pos_before <= 0 < shares:
             parts.append("New position")
 
@@ -98,11 +119,160 @@ class InsiderBuyAlert:
         if self.is_cluster:
             n = len(self.cluster_buys) + 1
             parts.append(f"Cluster ×{n}")
+        if self.is_accumulating():
+            parts.append(f"Accumulating ×{self.accum_stats['buy_days']}d")
         if self.squeeze_score and self.squeeze_score >= 40:
             parts.append(f"Squeeze {self.squeeze_score}/100")
         if self.borrow_rate and self.borrow_rate >= 0.05:
             parts.append(f"Borrow {self.borrow_rate:.1%}")
         return " · ".join(parts)
+
+    # ── Accumulation history ───────────────────────────────────────────────────
+
+    def is_accumulating(self) -> bool:
+        import config
+        return (self.accum_stats.get("buy_days") or 0) >= config.ACCUM_MIN_BUY_DAYS
+
+    def _accumulation_field(self) -> dict | None:
+        """
+        Render this insider's repeat-buy campaign.
+
+        The point is to answer at a glance the question the old per-transaction
+        card could not: is this one purchase, or the latest instalment of a
+        standing campaign — and how is the buyer doing on it?
+        """
+        s = self.accum_stats
+        if not self.is_accumulating():
+            return None
+
+        lines = []
+
+        span = ""
+        if s.get("first_date") and s.get("last_date"):
+            span = f" · {s['first_date']} → {s['last_date']}"
+        lines.append(
+            f"**{s['buy_days']} buy days** across {s.get('months_active', 0)} "
+            f"month(s){span}"
+        )
+
+        cum = f"**{_fmt_usd(s.get('total_value', 0))}** cumulative"
+        if s.get("total_shares"):
+            cum += f" · {s['total_shares']:,.0f} shares"
+        lines.append(cum)
+
+        avg   = s.get("avg_price")
+        price = self.market.get("price")
+        if avg:
+            line = f"Avg cost **${avg:.2f}**"
+            if price:
+                pnl = (price - avg) / avg
+                line += f" vs **${price:.2f}** now (**{pnl:+.1%}**)"
+            lines.append(line)
+
+        tags = []
+        if s.get("underwater"):
+            tags.append("🔻 still buying while underwater")
+        elif s.get("averaging_down"):
+            tags.append("📉 averaging down")
+        pos_start = s.get("position_before_window") or 0
+        if pos_start > 0 and s.get("total_shares"):
+            tags.append(f"position +{s['total_shares'] / pos_start:.0%} over window")
+        if tags:
+            lines.append(" · ".join(tags))
+
+        return {
+            "name":   "🔁 Accumulation History",
+            "value":  "\n".join(lines),
+            "inline": False,
+        }
+
+    def _cluster_field(self) -> dict | None:
+        """
+        Render the other insiders buying alongside this one.
+
+        Kept separate from Accumulation History because the two answer different
+        questions — depth versus breadth — and collapsing them would hide which
+        of the two is actually carrying the score.
+        """
+        if not self.is_cluster or not self.cluster_buys:
+            return None
+
+        n_total = len(self.cluster_buys) + 1
+        head = f"**{n_total} different insiders** bought in the last {self._cluster_window()}d"
+        if self.cluster_span:
+            head += f" · spread over {self.cluster_span}d"
+
+        lines = [head]
+        combined = (self.txn.get("value") or 0) + sum(
+            c.get("value") or 0 for c in self.cluster_buys
+        )
+        lines.append(f"Combined **{_fmt_usd(combined)}**")
+
+        # Cap the roster so a very wide cluster cannot blow the embed limit.
+        for c in self.cluster_buys[:6]:
+            days = c.get("buy_days") or 1
+            suffix = f" ×{days}d" if days > 1 else ""
+            lines.append(
+                f"• {c.get('name', '?')} ({c.get('role', 'Insider')}) — "
+                f"{_fmt_usd(c.get('value') or 0)}{suffix}"
+            )
+        if len(self.cluster_buys) > 6:
+            lines.append(f"• …and {len(self.cluster_buys) - 6} more")
+
+        return {
+            "name":   "👥 Cluster — Other Insiders Buying",
+            "value":  "\n".join(lines),
+            "inline": False,
+        }
+
+    @staticmethod
+    def _cluster_window() -> int:
+        import config
+        return config.CLUSTER_WINDOW_DAYS
+
+    def _prior_flag_field(self) -> dict | None:
+        """
+        What has happened since SINSI first called this name.
+
+        Shown on repeat alerts so a second card is read against the first rather
+        than as fresh news — a ticker being flagged again after running +30% is a
+        different proposition from one flagged again after falling 20%.
+        """
+        from data.performance import summarise_flag
+
+        if not self.prior_flag or not self.prior_flag.get("first_price"):
+            return None
+
+        s = summarise_flag(self.prior_flag, self.market.get("price"))
+        if s["change_pct"] is None:
+            return None
+
+        days = s["days"]
+        when = f"{days}d ago" if days else "today"
+        arrow = "🟢" if s["change_pct"] > 0 else "🔴" if s["change_pct"] < 0 else "⚪"
+
+        lines = [
+            f"{arrow} First flagged **{when}** ({s['first_date']}) at "
+            f"**${s['first_price']:.2f}** · score {s['first_score']} "
+            f"({s['first_kind']})",
+            f"Now **${s['price']:.2f}** — **{s['change_pct']:+.1%}** since flag",
+        ]
+
+        extra = []
+        if s["peak_pct"] is not None:
+            extra.append(f"peak {s['peak_pct']:+.1%}")
+        if s["drawdown_pct"] is not None and s["drawdown_pct"] < -0.01:
+            extra.append(f"{s['drawdown_pct']:.1%} off peak")
+        if s["alert_count"]:
+            extra.append(f"{s['alert_count']} prior alert(s)")
+        if extra:
+            lines.append(" · ".join(extra))
+
+        return {
+            "name":   "📌 Since First Flag",
+            "value":  "\n".join(lines),
+            "inline": False,
+        }
 
     # ── Render ─────────────────────────────────────────────────────────────────
 
@@ -120,6 +290,12 @@ class InsiderBuyAlert:
         # ── Title ──────────────────────────────────────────────────────────────
         if self.is_director_special:
             title = f"🎯 Director Buy — ${self.ticker}"
+        elif self.is_cluster and self.cluster_buys:
+            # Breadth leads over depth: several people acting independently is a
+            # stronger headline than one person acting repeatedly.
+            title = f"👥 Cluster Buy — ${self.ticker}"
+        elif self.is_accumulating():
+            title = f"🔁 Insider Accumulating — ${self.ticker}"
         elif tier_label == "Exceptional":
             title = f"💎 Exceptional Insider Buy — ${self.ticker}"
         elif tier_label == "Strong":
@@ -162,6 +338,20 @@ class InsiderBuyAlert:
             {"name": "Price",  "value": f"${self.txn.get('price', 0):.2f}",  "inline": True},
             {"name": "Value",  "value": f"**{_fmt_usd(self.txn.get('value', 0))}**", "inline": True},
         ]
+
+        # Repeat-buy campaign, if any — placed directly under the transaction so
+        # this buy is immediately read in the context of the ones before it.
+        accum_field = self._accumulation_field()
+        if accum_field:
+            fields.append(accum_field)
+
+        cluster_field = self._cluster_field()
+        if cluster_field:
+            fields.append(cluster_field)
+
+        prior_field = self._prior_flag_field()
+        if prior_field:
+            fields.append(prior_field)
 
         # Market context (squeeze + price action on one field)
         ctx_parts = []

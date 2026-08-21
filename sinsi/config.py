@@ -13,10 +13,48 @@ MIN_SELL_SCORE         = 45      # sells are noisier — require stronger signal
 # M=option exercise, A=award/grant, G=gift, F=tax withholding, J=other, W=will
 SKIP_CODES = {"M", "A", "G", "F", "J", "W"}
 
-# Cluster Buying (multiple insiders, same company, short window)
-CLUSTER_WINDOW_DAYS   = 7
+# Cluster Buying — several DIFFERENT insiders at one company in a short window.
+# Distinct from accumulation below, which is ONE insider buying repeatedly.
+# Counted per person, not per filing: an insider who files five times in the
+# window is one member of the cluster, not five.
+CLUSTER_WINDOW_DAYS   = 10
 CLUSTER_MIN_INSIDERS  = 2
-CLUSTER_MIN_TOTAL_USD = 100_000
+CLUSTER_MIN_TOTAL_USD = 100_000   # gate for the standalone cluster ALERT only;
+                                  # the score dimension has its own size tiers so
+                                  # a modest cluster still lifts the score.
+
+# ── Accumulation (one insider buying repeatedly over time) ────────────────────
+# Cluster detection answers "are several insiders buying at once?".  Accumulation
+# answers the different question "has THIS insider been buying over and over?".
+# Without it a serial accumulator scores worse on every successive buy, because
+# the position-increase term shrinks as their position grows (COE's CEO added
+# $226M across 118 filings and never scored above 15 on the position term).
+ACCUM_WINDOW_DAYS     = 180   # how far back the per-insider buy ledger looks
+ACCUM_SEED_DAYS       = 365   # deeper history pulled once per company on first scan
+
+# Backfill is expensive: a prolific daily filer can have 400+ Form 4s in a year,
+# and EDGAR returns HTTP 429 if you sustain too high a request rate. Seeding a
+# whole watchlist in one cycle would trip that and leave companies unseeded, so
+# we backfill only a couple of companies per scan and let the rest follow on
+# later cycles. A 20-ticker watchlist is fully seeded within about an hour.
+ACCUM_SEED_PER_CYCLE  = 2
+
+# A "buy day" is one calendar date on which the insider bought, regardless of how
+# many line items the Form 4 splits it into.  RCG's CEO files ~6 lots per day;
+# counting raw transactions would massively overstate persistence.
+ACCUM_MIN_BUY_DAYS    = 3     # fewer distinct buy days than this scores nothing
+
+# Cumulative-value bypass: an insider whose buys individually fall under the
+# per-filing dollar floor still qualifies once their window total clears this.
+# Fixes RCG, where each day is ~$2.1K against a $5K floor but the window total
+# runs into six figures.
+ACCUM_BYPASS_MIN_USD  = 25_000
+
+# Escalation gating — how often a known accumulator may re-alert.
+# Without this RCG's CEO would post every trading day for years.
+ACCUM_COOLDOWN_DAYS   = 21    # quiet period after an accumulation alert
+ACCUM_ESCALATION_MULT = 2.0   # …unless cumulative $ has grown by this multiple
+ACCUM_ESCALATION_SPIKE = 3.0  # …or a single buy is this many × the running average
 
 # Short Squeeze Score (out of 100) — alert when score >= SQUEEZE_ALERT_SCORE
 SQUEEZE_ALERT_SCORE     = 50

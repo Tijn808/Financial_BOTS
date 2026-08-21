@@ -58,8 +58,6 @@ def _scan_company(ticker: str, cik: str, company: str, state: dict) -> None:
         market = {}
 
     for filing in new:
-        st.mark_seen(state, filing["accession"])
-
         cik_int    = int(cik)
         acc_nodash = filing["accession"].replace("-", "")
         url = (
@@ -73,8 +71,15 @@ def _scan_company(ticker: str, cik: str, company: str, state: dict) -> None:
             offering = edgar.parse_offering_details(
                 cik, filing["accession"], filing["primary_doc"]
             )
+        except edgar.RateLimited:
+            # Leave unseen: posting a detail-less dilution warning now would
+            # burn the one alert this filing gets. Retry on the next cycle.
+            print("    [dilution] EDGAR rate-limited; deferring to next cycle")
+            return
         except Exception as e:
             print(f"    [dilution] Could not parse offering details: {e}")
+
+        st.mark_seen(state, filing["accession"])
 
         print(f"    → {filing['form']} filed {filing['filed']}"
               + (f" | proceeds ~${offering['gross_proceeds']/1e6:.1f}M"

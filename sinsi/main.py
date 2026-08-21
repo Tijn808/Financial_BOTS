@@ -7,6 +7,8 @@ Usage:
   python main.py --remove AAPL          # remove ticker
   python main.py --list                 # show watchlist
   python main.py --scores               # print squeeze scores without posting
+  python main.py --flagged              # what SINSI flagged, and what it did since
+  python main.py --flagged --no-refresh # same, using stored prices (no API calls)
   python main.py --filter show          # show discovery filters
   python main.py --filter max-cap 500M  # set max market cap
   python main.py --filter min-cap 10M   # set min market cap
@@ -35,17 +37,44 @@ if not Path("watchlist.json").exists() and not Path("config.py").exists():
     print("  cd sinsi && ../.venv/bin/python main.py", file=sys.stderr)
     sys.exit(1)
 
-# Prevent multiple scanner instances running simultaneously (causes duplicate posts)
+# Prevent multiple scanner instances running simultaneously (causes duplicate posts).
+# Acquired lazily rather than at import: read-only commands like --flagged, --list
+# and --help must remain usable while the scanner is running, which is precisely
+# when you want to inspect what it has been doing.
 _LOCK_FILE = Path("state/.sinsi-scanner.lock")
-_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-_lock_fd = open(_LOCK_FILE, "w")
-try:
-    fcntl.flock(_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+_lock_fd = None
+
+
+def acquire_scanner_lock() -> bool:
+    """Take the exclusive scanner lock. False if another instance holds it."""
+    global _lock_fd
+    _LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _lock_fd = open(_LOCK_FILE, "w")
+    try:
+        fcntl.flock(_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        _lock_fd.close()
+        _lock_fd = None
+        return False
     _lock_fd.write(str(os.getpid()))
     _lock_fd.flush()
-except BlockingIOError:
-    print("ERROR: Another sinsi/main.py is already running. Exiting to prevent duplicate posts.")
-    sys.exit(1)
+    return True
+
+
+def scanner_is_running() -> bool:
+    """True if a scanner instance currently holds the lock."""
+    if not _LOCK_FILE.exists():
+        return False
+    try:
+        with open(_LOCK_FILE, "r+") as fd:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return False
 
 import config
 import state as st
@@ -256,6 +285,80 @@ def cmd_perf() -> None:
     print()
 
 
+def cmd_flagged(refresh: bool = True) -> None:
+    """
+    Show every ticker SINSI has flagged, and what it has done since.
+
+    Prices for watchlist tickers are kept current by the squeeze scanner each
+    cycle; discovery flags are not on the watchlist and nothing refreshes them
+    between alerts, so by default we fetch live prices here.
+    """
+    from data.market import get_market_data
+    from data.performance import aggregate_by, all_flags, summarise_flag
+
+    state = st.load()
+    flags = all_flags(state)
+    if not flags:
+        print("Nothing flagged yet.")
+        return
+
+    print(f"\n{len(flags)} flagged ticker(s)\n")
+    print(f"{'Ticker':<8} {'Flagged':<12} {'Days':>5} {'Signal':<13} {'Sc':>3} "
+          f"{'Flag $':>9} {'Now $':>9} {'Change':>9} {'Peak':>8} {'Alerts':>7}")
+    print("─" * 96)
+
+    rows = []
+    for entry in flags:
+        price = None
+        if refresh:
+            try:
+                price = get_market_data(entry["ticker"]).get("price")
+                # Persist so peak/low stay accurate even for discovery flags.
+                from data.performance import update_price
+                update_price(state, entry["ticker"], price)
+            except Exception:
+                pass
+            time.sleep(1.1)
+        s = summarise_flag(entry, price)
+        rows.append(s)
+
+        fp = f"${s['first_price']:.2f}" if s["first_price"] else "N/A"
+        np_ = f"${s['price']:.2f}"      if s["price"]       else "N/A"
+        ch = f"{s['change_pct']:+.1%}"  if s["change_pct"] is not None else "N/A"
+        pk = f"{s['peak_pct']:+.1%}"    if s["peak_pct"]   is not None else "—"
+        print(f"{s['ticker']:<8} {s['first_date']:<12} {s['days'] or 0:>5} "
+              f"{(s['first_kind'] or '?'):<13} {s['first_score'] or 0:>3} "
+              f"{fp:>9} {np_:>9} {ch:>9} {pk:>8} {s['alert_count']:>7}")
+
+    scored = [r for r in rows if r["change_pct"] is not None]
+    if scored:
+        avg  = sum(r["change_pct"] for r in scored) / len(scored)
+        wins = sum(1 for r in scored if r["change_pct"] > 0)
+        print("─" * 96)
+        print(f"{len(scored)} measurable · avg {avg:+.1%} · "
+              f"win rate {wins / len(scored):.0%}")
+
+        for field, label in (("first_kind", "By signal"), ("score_band", "By score")):
+            buckets = aggregate_by(state, field)
+            if len(buckets) > 1:
+                print(f"\n{label}:")
+                for k, b in sorted(buckets.items(), key=lambda kv: -kv[1]["avg"]):
+                    print(f"  {k:<14} n={b['n']:<3} avg {b['avg']:+.1%}  "
+                          f"win {b['win_rate']:.0%}  "
+                          f"best {b['best']:+.1%}  worst {b['worst']:+.1%}")
+
+    # Only persist refreshed peak/low when no scanner owns the state file.
+    # Both processes hold the whole state in memory and write it wholesale, so
+    # saving here while the loop is running would clobber everything it has
+    # recorded since its last save.
+    if refresh:
+        if scanner_is_running():
+            print("\n(scanner running — refreshed prices shown but not saved)")
+        else:
+            st.save(state)
+    print()
+
+
 def cmd_lookup(ticker: str) -> None:
     """Fetch a snapshot for any ticker and post it to Discord."""
     from data.market import calc_squeeze_score, get_borrow_rate, get_market_data
@@ -329,6 +432,11 @@ def cmd_scores() -> None:
 # ── Scanner loop ───────────────────────────────────────────────────────────────
 
 def run_loop() -> None:
+    if not acquire_scanner_lock():
+        print("ERROR: Another sinsi/main.py is already running. "
+              "Exiting to prevent duplicate posts.")
+        sys.exit(1)
+
     wl = load_watchlist()
     n  = len(wl.get("tickers", []))
 
@@ -395,6 +503,14 @@ def run_loop() -> None:
         _grants_cycle += 1
 
         st.prune_old_cluster_data(state, config.CLUSTER_WINDOW_DAYS)
+        # Ledger keeps a much longer window than clusters — accumulation is a
+        # months-long signal, so it is pruned on its own schedule.
+        from data import accumulation
+        accumulation.prune(state, config.ACCUM_WINDOW_DAYS)
+        dropped = st.prune_seen_filings(state)
+        if dropped:
+            print(f"  [state] pruned {dropped} seen filing(s) older than "
+                  f"{st.SEEN_RETAIN_YEARS} years")
         st.save(state)
 
         _maybe_post_daily_summary()
@@ -442,6 +558,8 @@ def main() -> None:
     parser.add_argument("--remove", metavar="TICKER", help="Remove ticker from watchlist")
     parser.add_argument("--list",   action="store_true", help="Show watchlist")
     parser.add_argument("--perf",   action="store_true", help="Show performance since each ticker was added")
+    parser.add_argument("--flagged", action="store_true", help="Show every flagged ticker and its move since the flag")
+    parser.add_argument("--no-refresh", action="store_true", help="With --flagged: use stored prices, skip live fetch")
     parser.add_argument("--scores", action="store_true", help="Print squeeze scores (no posting)")
     parser.add_argument("--lookup", metavar="TICKER", help="Post on-demand snapshot to Discord")
     parser.add_argument("--filter", metavar="CMD [VALUE]", nargs="+", help="Manage discovery filters")
@@ -455,6 +573,8 @@ def main() -> None:
         cmd_list()
     elif args.perf:
         cmd_perf()
+    elif args.flagged:
+        cmd_flagged(refresh=not args.no_refresh)
     elif args.scores:
         cmd_scores()
     elif args.lookup:

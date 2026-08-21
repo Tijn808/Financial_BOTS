@@ -42,8 +42,15 @@ def _scan_ticker(ticker: str, company: str, state: dict) -> None:
     print(f"  [activist] {ticker}: {len(new)} new 13D/13G filing(s)")
 
     for filing in new:
+        # Marked only after the post succeeds — otherwise a transient Discord
+        # failure silently swallows the alert, since the next cycle sees the
+        # filing as already handled.
+        try:
+            discord_bot.post_activist(ticker, company, filing)
+        except Exception as e:
+            print(f"  [activist] Post failed for {filing['accession']}, will retry: {e}")
+            continue
         st.mark_seen(state, filing["accession"])
-        discord_bot.post_activist(ticker, company, filing)
         time.sleep(1)
 
 
