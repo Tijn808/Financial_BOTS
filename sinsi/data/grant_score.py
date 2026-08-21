@@ -19,6 +19,12 @@ and the old scanner threw away.
   Commitment  (0–10)  committed contract dollars vs an unexercised ceiling
   Confluence  (0–10)  are insiders or institutions already positioned here?
 
+Impact is not merely the largest dimension — it gates the rest. The four
+supporting dimensions are scaled by how material the award is, because an award
+the company will barely notice cannot be significant however prestigious the
+programme. Without that, additive scoring ranked Boeing at 1% of revenue (23)
+level with Perimeter Solutions at 20% of revenue (26).
+
 A prerequisite sits in front of all of it: the recipient must be a listed
 company (data/recipient.py). Most federal money goes to national labs,
 universities and nonprofits, which are untradeable and are dropped outright.
@@ -182,8 +188,14 @@ def calc_grant_score(
                        f"**{_usd(annual)}/yr**")
 
     impact_scored = False
+    materiality = 0.0          # award's annual value as a share of the company
     if revenue and revenue > 0 and effective > 0:
         rr = effective / revenue
+        # Weighting uses the UNDISCOUNTED share. "Is this award big relative to
+        # the company?" and "how likely is the ceiling to be spent?" are
+        # different questions; letting the ceiling haircut drive both shrinks
+        # impact and then shrinks the supporting factors again on top of it.
+        materiality = (annual / revenue) if annual else rr
         impact_scored = True
         if rr >= 1.0:
             score += 40
@@ -211,6 +223,9 @@ def calc_grant_score(
 
     if not impact_scored and cap and cap > 0 and effective > 0:
         cr = effective / cap
+        # Market cap is a weaker denominator than revenue, so the same ratio
+        # implies less about operational impact. Scaled down accordingly.
+        materiality = ((annual / cap) if annual else cr) * 0.6
         if cr >= 0.50:
             score += 38
             factors.append(f"Annual value = {cr:.0%} of market cap 🚀")
@@ -231,83 +246,101 @@ def calc_grant_score(
     elif not impact_scored:
         factors.append("No revenue or market cap available — impact not assessed ⚠️")
 
+    impact_points = score
+    quality = 0
+
     # ── Novelty ───────────────────────────────────────────────────────────────
     # The single largest source of noise. USASpending re-surfaces an award every
     # time it is modified, so a contract signed in 2017 reappears for years. The
     # market priced that in long ago.
     new = is_new_award(award, config.GRANT_NEW_AWARD_DAYS)
     if new is True:
-        score += 20
+        quality += 20
         factors.append("New award — period of performance just began ✨")
     elif new is False:
         start = award.get("Start Date")
         factors.append(f"Modification to an existing contract (started {start}) — "
                        f"not new revenue")
     else:
-        score += 6  # unknown start date; do not punish outright
+        quality += 6  # unknown start date; do not punish outright
 
     # ── Programme ─────────────────────────────────────────────────────────────
     blob = f"{desc} {ctype}"
     if _SBIR_PHASE2.search(blob):
-        score += 20
+        quality += 20
         factors.append("SBIR/STTR Phase II+ — prototype already validated 🔬")
     elif psc in _PSC_RD:
         pts = 16 if _ELITE_AGENCY.search(agency) else 13
-        score += pts
+        quality += pts
         factors.append("Research & development contract 🔬"
                        + (" · advanced-research office" if pts == 16 else ""))
     elif psc in _PSC_HARDWARE:
-        score += 12
+        quality += 12
         factors.append("Hardware / systems production")
     elif _ELITE_AGENCY.search(agency):
-        score += 14
+        quality += 14
         factors.append("Advanced-research office (DARPA / BARDA / MDA / IARPA)")
     elif psc in _PSC_IT:
-        score += 5
+        quality += 5
         factors.append("IT services — competitive, low-margin work")
     elif psc in _PSC_SERVICES:
-        score += 3
+        quality += 3
         factors.append("Professional/support services — commodity staffing work")
     elif _STRONG_AGENCY.search(agency):
-        score += 9
+        quality += 9
         factors.append("Defense / space / energy / health agency")
     else:
-        score += 4
+        quality += 4
 
     if _SBIR_ANY.search(blob) and not _SBIR_PHASE2.search(blob):
-        score += 4
+        quality += 4
         factors.append("SBIR/STTR programme")
 
     # ── Commitment ────────────────────────────────────────────────────────────
     if not is_ceiling and "DEFINITIVE" in ctype:
-        score += 10
+        quality += 10
         factors.append("Definitive contract — committed dollars")
     elif not is_ceiling and ctype:
-        score += 6
+        quality += 6
         factors.append(f"{ctype.title()}")
     elif not ctype:
-        score += 4
+        quality += 4
 
     # A contract almost fully paid out is history, not news.
     if outlays and amount and amount > 0:
         used = outlays / amount
         if used >= 0.90:
-            score = max(0, score - 8)
+            quality = max(0, quality - 8)
             factors.append(f"{used:.0%} already outlaid — contract nearly complete")
 
     # ── Confluence ────────────────────────────────────────────────────────────
     if ctx.get("insider_flagged"):
-        score += 6
+        quality += 6
         factors.append("SINSI has already flagged insider buying here 🔁")
     if ctx.get("on_watchlist"):
-        score += 3
+        quality += 3
         factors.append("On your watchlist ⭐")
     if ctx.get("institutions"):
-        score += 2
+        quality += 2
         factors.append(f"Held by {ctx['institutions']} TINA-tracked fund(s)")
 
     # Prefix resolution is an inference from a subsidiary name, so the award may
     # sit in a unit rather than move the parent.
+    # Quality counts only in proportion to how much the award actually matters.
+    #
+    # Additive scoring let a prestigious contract at a giant company outrank a
+    # transformative one at a small company: Boeing at 1% of revenue scored 23
+    # purely on "R&D contract" plus "definitive contract", while Perimeter
+    # Solutions at 20% of revenue scored 26. Three points is not a defensible
+    # gap. A contract the company will barely notice cannot be significant no
+    # matter which agency issued it, so quality is scaled by materiality and
+    # reaches full weight only once the award is worth ~15% of annual revenue.
+    weight = min(1.0, materiality / 0.15) if materiality > 0 else 0.0
+    score = impact_points + int(quality * weight)
+    if 0 < weight < 1.0:
+        factors.append(f"Supporting factors weighted {weight:.0%} — award is a "
+                       f"small share of this company's business")
+
     conf = ctx.get("confidence")
     if conf == "unit":
         score = int(score * 0.9)
@@ -330,8 +363,17 @@ def _usd(v: float) -> str:
 
 
 def tier(score: int) -> tuple[str, str]:
-    if score >= 70:
+    """
+    Tier bands, calibrated to how these scores actually distribute.
+
+    Weighting the supporting factors by materiality compresses the range: an
+    award has to be worth a real share of the company's revenue before anything
+    else counts, so 60 here is a much stronger claim than 60 on the insider
+    score. Reusing the insider engine's 70/50 bands would have labelled every
+    federal award "Notable" regardless of how transformative it was.
+    """
+    if score >= 55:
         return "Exceptional", "💎"
-    if score >= 50:
+    if score >= 35:
         return "Strong", "🔥"
     return "Notable", "⭐"

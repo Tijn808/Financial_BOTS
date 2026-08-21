@@ -123,7 +123,13 @@ LOOKBACK_DAYS = 7     # how far back to look for new filings on first run
 # an award matters. A $3M contract at a $40M-cap company is far more significant
 # than a $700M contract at Regeneron.
 GRANT_MIN_AWARD_USD   = 1_000_000
-GRANT_MIN_SCORE       = 40     # 40–55: notable, 55–70: strong, 70+: exceptional
+# Calibrated to the observed distribution rather than to a round number. Once
+# supporting factors are weighted by materiality (see data/grant_score.py) the
+# scores compress hard and honestly: across 30 days of federal spending the
+# tradeable awards ran 63, 43, 26, then 10 and below. A gate of 25 takes the
+# three that matter and stops just above the cliff. Raising it to 30 would have
+# discarded a $150M/yr award worth 20% of the recipient's revenue.
+GRANT_MIN_SCORE       = 25
 GRANT_LOOKBACK_DAYS   = 7
 
 # Awards are pulled in SIZE BANDS rather than as one list sorted by amount.
@@ -165,4 +171,4 @@ GRANT_NEW_AWARD_DAYS = 120
 # guesses, not facts — live sampling produced GAP SOLUTIONS -> Gap Inc and
 # DIXIE MARINE -> Dixie Group. They must clear a higher bar before they are
 # worth your time verifying.
-GRANT_MIN_SCORE_LEAD = 60
+GRANT_MIN_SCORE_LEAD = 35
