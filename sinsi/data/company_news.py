@@ -16,7 +16,15 @@ separately and often lags by days. The submissions index is the same endpoint th
 Form 4 scanner already polls, so this is cheap and consistent.
 """
 
+import re
+import warnings
 from datetime import date, timedelta
+
+from bs4 import XMLParsedAsHTMLWarning
+
+# EDGAR serves some filings as XHTML; the HTML parser reads them fine and the
+# warning only clutters the scanner log.
+warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
 
 # Only consulted for awards that already cleared the score gate, so a handful of
 # lookups per cycle at most.
@@ -87,6 +95,114 @@ def nearest_disclosure(ticker: str, award_date: str | None,
     if best:
         best = {**best, "gap_days": best_gap}
     return best
+
+
+# 8-K item numbers, by what they actually tell you. Proximity in time is not
+# evidence: SIGA filed an 8-K the same day one of its award periods began, and
+# it was a quarterly-earnings filing with nothing to do with the contract.
+# Claiming otherwise put a confident and wrong sentence on the card.
+_ITEM_MEANING = {
+    "1.01": ("Material definitive agreement", True),
+    "1.02": ("Termination of a material agreement", True),
+    "2.02": ("Quarterly / annual results", False),
+    "2.01": ("Completion of acquisition or disposition", False),
+    "5.02": ("Officer or director change", False),
+    "7.01": ("Regulation FD disclosure", None),
+    "8.01": ("Other events", None),
+    "9.01": ("Financial statements and exhibits", False),
+}
+
+# Words that mark an Item 7.01/8.01 as contract-related, since those items are
+# generic containers used for anything a company chooses to announce.
+_CONTRACT_WORDS = re.compile(
+    r"\b(contract|award|procurement|BARDA|task\s+order|delivery\s+order|"
+    r"option\s+exercise|government|federal|Department\s+of|agency)\b",
+    re.IGNORECASE,
+)
+
+
+def describe_8k(url: str) -> dict:
+    """
+    Read an 8-K and report which Items it actually contains.
+
+    Returns {items: [(code, label)], summary: str, contract_related: bool}.
+    Everything empty on failure — this only ever adds context to a card.
+    """
+    from data import edgar
+    try:
+        import requests as _rq
+        from bs4 import BeautifulSoup
+        r = _rq.get(url, headers=edgar.HEADERS, timeout=25)
+        r.raise_for_status()
+        text = BeautifulSoup(r.text, "lxml").get_text(" ", strip=True)
+    except Exception:
+        return {"items": [], "summary": "", "contract_related": False}
+
+    codes = []
+    for m in re.finditer(r"Item\s+(\d\.\d{2})", text):
+        c = m.group(1)
+        if c not in codes:
+            codes.append(c)
+
+    items, contract = [], False
+    for c in codes:
+        label, is_contract = _ITEM_MEANING.get(c, ("", None))
+        items.append((c, label or "Other"))
+        if is_contract is True:
+            contract = True
+        elif is_contract is None and _CONTRACT_WORDS.search(text):
+            contract = True
+
+    # First substantive sentence after the first Item heading.
+    summary = ""
+    m = re.search(r"Item\s+\d\.\d{2}[^.]{0,80}\.\s*(.{80,600}?\.)\s", text, re.S)
+    if m:
+        summary = re.sub(r"\s+", " ", m.group(1)).strip()
+
+    return {"items": items, "summary": summary, "contract_related": contract}
+
+
+def recent_headlines(ticker: str, limit: int = 4) -> list[dict]:
+    """
+    Recent news headlines for a ticker, from the Finviz quote page.
+
+    Finviz was chosen over Google News RSS after comparing both on the same
+    ticker: Finviz returned dated, on-topic company headlines, while the RSS
+    feed mixed in listicles that merely mentioned the company in passing.
+    """
+    try:
+        from bs4 import BeautifulSoup
+        import curl_cffi.requests as cr
+        r = cr.get(f"https://finviz.com/quote.ashx?t={ticker}&ty=c&ta=1&p=d",
+                   impersonate="chrome", timeout=20)
+        soup = BeautifulSoup(r.text, "lxml")
+    except Exception:
+        return []
+
+    rows = soup.select("table.news-table tr") or soup.select("#news-table tr")
+    out, last_date = [], ""
+    for tr in rows[: limit * 3]:
+        a  = tr.find("a")
+        td = tr.find("td")
+        if not a or not td:
+            continue
+        stamp = td.get_text(strip=True)
+        # Finviz prints the date only on the first item of each day.
+        if " " in stamp:
+            last_date = stamp.split()[0]
+        href = a.get("href", "")
+        # Finviz mixes absolute publisher links with site-relative ones; a bare
+        # "/news/123" is not a valid Discord link target.
+        if href.startswith("/"):
+            href = "https://finviz.com" + href
+        out.append({
+            "date":  last_date or stamp,
+            "title": a.get_text(strip=True),
+            "url":   href,
+        })
+        if len(out) >= limit:
+            break
+    return out
 
 
 def news_url(ticker: str) -> str:

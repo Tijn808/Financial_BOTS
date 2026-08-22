@@ -1155,23 +1155,55 @@ def post_grant_alert(
         except Exception:
             disclosure = None
     if disclosure:
-        when = ("the same day the award began"
-                if disclosure["gap_days"] == 0
+        # Read what the 8-K actually contains rather than inferring from its
+        # date. Proximity alone is not evidence: SIGA filed an 8-K the same day
+        # one of its award periods began and it was a quarterly-results filing,
+        # which the card previously announced as "likely announces this award".
+        try:
+            from data.company_news import describe_8k
+            info = describe_8k(disclosure["url"])
+        except Exception:
+            info = {"items": [], "summary": "", "contract_related": False}
+
+        when = ("the same day the award began" if disclosure["gap_days"] == 0
                 else f"{disclosure['gap_days']} day(s) from the award start")
-        fields.append({
-            "name":   "📰 Company Disclosure",
-            "value":  (f"8-K filed **{disclosure['filed']}** — {when}, so it likely "
-                       f"announces this award\n"
-                       f"[Read the filing]({disclosure['url']})"),
-            "inline": False,
-        })
+        lines = [f"8-K filed **{disclosure['filed']}** — {when}"]
+        if info.get("items"):
+            lines.append("· " + " · ".join(f"**Item {c}** {lbl}"
+                                           for c, lbl in info["items"][:3]))
+        if info.get("contract_related"):
+            lines.append("✅ Contract-related — this likely covers the award")
+        elif info.get("items"):
+            lines.append("⚠️ Not contract-related — filed near the award date "
+                         "but about something else")
+        if info.get("summary"):
+            lines.append(f"> {info['summary'][:320]}")
+        lines.append(f"[Read the filing]({disclosure['url']})")
+        fields.append({"name": "📑 Company Disclosure (8-K)",
+                       "value": "\n".join(lines)[:1024], "inline": False})
     elif ticker:
         fields.append({
-            "name":   "📰 Company Disclosure",
+            "name":   "📑 Company Disclosure (8-K)",
             "value":  "No 8-K filed near this award date — not yet announced, "
                       "or not deemed material by the company",
             "inline": False,
         })
+
+    # Recent company news, so the alert carries something to read rather than a
+    # link to go and find it.
+    if ticker:
+        try:
+            from data.company_news import recent_headlines
+            heads = recent_headlines(ticker, 4)
+        except Exception:
+            heads = []
+        if heads:
+            fields.append({
+                "name":  "📰 Recent News",
+                "value": "\n".join(f"`{h['date']}` [{h['title'][:88]}]({h['url']})"
+                                   for h in heads if h.get("url"))[:1024],
+                "inline": False,
+            })
 
     embed = {
         "title":     title,
