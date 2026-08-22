@@ -442,6 +442,9 @@ def _check_cluster(ticker: str, cik: str, state: dict) -> None:
     ]
     discord_bot.post_cluster_buy(ticker, ticker, window, edgar_url)
     st.mark_cluster_alerted(state, cid)
+    # Persist immediately: a restart before the end of the cycle would
+    # otherwise lose this and re-post the same cluster next start.
+    st.checkpoint(state)
     time.sleep(1)
 
 
@@ -466,4 +469,7 @@ def _check_sell_cluster(ticker: str, cik: str, state: dict) -> None:
     )
     discord_bot.post_cluster_sell(ticker, window[0].get("company", ticker), window, edgar_url)
     st.mark_sell_cluster_alerted(state, cid)
+    # Persist immediately: a restart before the end of the cycle would
+    # otherwise lose this and re-post the same cluster next start.
+    st.checkpoint(state)
     time.sleep(1)

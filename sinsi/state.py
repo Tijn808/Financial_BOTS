@@ -52,8 +52,46 @@ def load() -> dict:
 
 
 def save(state: dict) -> None:
+    """
+    Persist state atomically.
+
+    Written to a temporary file and renamed, because state is now saved several
+    times per cycle rather than once at the end — a crash partway through a
+    plain write would leave truncated JSON and lose everything.
+    """
+    import os
+    import tempfile
+
     _STATE_FILE.parent.mkdir(exist_ok=True)
-    _STATE_FILE.write_text(json.dumps(state, indent=2))
+    fd, tmp = tempfile.mkstemp(dir=str(_STATE_FILE.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(state, fh, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, _STATE_FILE)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def checkpoint(state: dict) -> None:
+    """
+    Save mid-cycle, after anything that must not be repeated if we die now.
+
+    A full scan takes several minutes, and saving only at the end meant an
+    interruption anywhere in that window discarded every dedupe mark made during
+    it. Restarting the scanner four times during one afternoon re-posted the
+    same GWRS cluster alert four times, because each restart reloaded a state
+    file that had never recorded the first alert.
+    """
+    try:
+        save(state)
+    except Exception as e:
+        print(f"  [state] checkpoint failed: {e}")
 
 
 # seen_filings is stored as a list (JSON has no set), but membership is checked

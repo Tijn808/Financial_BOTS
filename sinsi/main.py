@@ -468,18 +468,21 @@ def run_loop() -> None:
             dilution.run(wl, state)
         except Exception as e:
             print(f"  [dilution] Fatal: {e}")
+        st.checkpoint(state)
 
         try:
             print(" Form 4 / insider trades")
             form4.run(wl, state)
         except Exception as e:
             print(f"  [form4] Fatal: {e}")
+        st.checkpoint(state)
 
         try:
             print(" Squeeze + borrow rates")
             squeeze.run(wl, state)
         except Exception as e:
             print(f"  [squeeze] Fatal: {e}")
+        st.checkpoint(state)
 
         try:
             print(" Activist filings (13D/13G)")
@@ -498,6 +501,7 @@ def run_loop() -> None:
             discovery.run(state)
         except Exception as e:
             print(f"  [discovery] Fatal: {e}")
+        st.checkpoint(state)
 
         if _grants_cycle % _GRANTS_EVERY == 0:
             try:
@@ -505,6 +509,7 @@ def run_loop() -> None:
                 grants.run(state)
             except Exception as e:
                 print(f"  [grants] Fatal: {e}")
+            st.checkpoint(state)
         _grants_cycle += 1
 
         st.prune_old_cluster_data(state, config.CLUSTER_WINDOW_DAYS)
