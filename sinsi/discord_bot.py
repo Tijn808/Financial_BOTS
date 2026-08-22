@@ -973,15 +973,66 @@ def post_grant_alert(
     ]
 
     # Size relative to the company — the number that decides whether this moves
-    # the stock at all.
+    # the stock at all. Revenue leads because it is the more concrete measure of
+    # what the award means operationally.
     cap = market.get("market_cap")
-    if ticker and cap:
-        ratio = (amount / cap) if amount else 0
+    rev = market.get("revenue")
+    if ticker and (cap or rev):
+        from data.grant_score import annualised_value
+        annual, yrs = annualised_value(award)
+        bits = []
+        if rev:
+            bits.append(f"**{annual / rev:.0%}** of annual revenue")
+        if cap:
+            bits.append(f"**{annual / cap:.0%}** of market cap")
+        line = f"Annualised **{_fmt_usd(annual)}/yr** = " + " · ".join(bits)
+        if rev:
+            line += f"\nRevenue **{_fmt_cap(rev)}** · Cap **{_fmt_cap(cap)}**" if cap else ""
+        fields.append({"name": "Vs Company", "value": line, "inline": False})
+
+    # Term. A headline figure spread over decades is a completely different
+    # proposition from the same figure over three years, and the raw amount
+    # gives no hint which it is.
+    end_date = award.get("End Date")
+    if start_date and end_date:
+        from data.grant_score import annualised_value
+        _, yrs = annualised_value(award)
+        term = f"{start_date} → {end_date}"
+        if yrs:
+            term += f"  ·  **{yrs:.1f} years**"
+        fields.append({"name": "Period of Performance", "value": term, "inline": False})
+
+    # How much has actually been paid out. An award is a ceiling until spent.
+    outlays = award.get("Total Outlays")
+    if outlays is not None and amount:
+        pct = outlays / amount if amount else 0
+        note = (" — barely started" if pct < 0.05
+                else " — nearly complete" if pct >= 0.9 else "")
         fields.append({
-            "name":   "Vs Company",
-            "value":  f"Cap **{_fmt_cap(cap)}** · award = **{ratio:.1%}** of market cap",
-            "inline": False,
+            "name":   "Spent So Far",
+            "value":  f"{_fmt_usd(outlays)} of {_fmt_usd(amount)} (**{pct:.0%}**){note}",
+            "inline": True,
         })
+
+    ctype = award.get("Contract Award Type")
+    if ctype:
+        fields.append({"name": "Award Type", "value": str(ctype).title(), "inline": True})
+
+    # What the government is actually buying. PSC and NAICS separate a research
+    # contract from commodity staffing on rows that otherwise look identical.
+    psc   = (award.get("PSC") or {}) or {}
+    naics = (award.get("NAICS") or {}) or {}
+    work = []
+    if psc.get("description"):
+        work.append(f"**{psc['description'].title()}** (PSC {psc.get('code','')})")
+    if naics.get("description"):
+        work.append(f"{naics['description'].title()} (NAICS {naics.get('code','')})")
+    if work:
+        fields.append({"name": "What Was Bought", "value": "\n".join(work), "inline": False})
+
+    funding = award.get("Funding Agency")
+    if funding and funding != agency:
+        fields.append({"name": "Funded By", "value": funding, "inline": True})
     if confidence == "prefix":
         fields.append({
             "name":   "⚠️ Attribution",
@@ -991,7 +1042,8 @@ def post_grant_alert(
         })
     if sub_agency and sub_agency != agency:
         fields.append({"name": "Sub-Agency", "value": sub_agency, "inline": True})
-    if start_date:
+    # Only when there is no End Date; otherwise Period of Performance covers it.
+    if start_date and not award.get("End Date"):
         fields.append({"name": "Start Date", "value": start_date, "inline": True})
     if description:
         desc_short = description[:200] + "…" if len(description) > 200 else description
@@ -1001,6 +1053,36 @@ def post_grant_alert(
         fields.append({
             "name":   "Score Breakdown",
             "value":  "\n".join(f"• {f}" for f in factors),
+            "inline": False,
+        })
+
+    # Corroborating disclosure. A USASpending row is an accounting record; an
+    # 8-K is the company telling the market. Its absence is informative too —
+    # a supposedly material award the company never disclosed is worth a second
+    # look at whether it is really material.
+    disclosure = None
+    if ticker:
+        try:
+            from data.company_news import nearest_disclosure
+            disclosure = nearest_disclosure(ticker, start_date)
+        except Exception:
+            disclosure = None
+    if disclosure:
+        when = ("the same day the award began"
+                if disclosure["gap_days"] == 0
+                else f"{disclosure['gap_days']} day(s) from the award start")
+        fields.append({
+            "name":   "📰 Company Disclosure",
+            "value":  (f"8-K filed **{disclosure['filed']}** — {when}, so it likely "
+                       f"announces this award\n"
+                       f"[Read the filing]({disclosure['url']})"),
+            "inline": False,
+        })
+    elif ticker:
+        fields.append({
+            "name":   "📰 Company Disclosure",
+            "value":  "No 8-K filed near this award date — not yet announced, "
+                      "or not deemed material by the company",
             "inline": False,
         })
 
@@ -1017,6 +1099,13 @@ def post_grant_alert(
         buttons.append(("📄 View Award", f"https://www.usaspending.gov/award/{internal_id}"))
     if ticker:
         buttons.append(("📊 Finviz", f"https://finviz.com/quote.ashx?t={ticker}"))
+        from data.company_news import news_url, usaspending_recipient_url
+        buttons.append(("📰 News", news_url(ticker)))
+        recip = usaspending_recipient_url(award)
+        if recip:
+            buttons.append(("🏛️ All Federal Awards", recip))
+    if disclosure:
+        buttons.append(("📑 8-K", disclosure["url"]))
 
     payload: dict = {"embeds": [embed]}
     if buttons:

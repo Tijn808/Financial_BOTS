@@ -48,6 +48,9 @@ _FIELDS = [
     # genuinely being spent, Contract Award Type identifies unexercised
     # ceilings, and PSC/NAICS say what is actually being bought.
     "End Date", "Total Outlays", "Contract Award Type", "PSC", "NAICS",
+    # Shown on the card rather than scored: who is paying (which can differ from
+    # who awarded it) and a link to the recipient's full federal history.
+    "Funding Agency", "recipient_id",
 ]
 
 
