@@ -200,3 +200,17 @@ GRANT_MIN_SCORE_LEAD = 35
 # refresh, which is what makes flag tracking accurate for that ticker.
 AUTO_WATCHLIST_ENABLED     = True
 AUTO_WATCHLIST_AFTER_FLAGS = 2
+
+# ── Channel volume guard ──────────────────────────────────────────────────────
+# A last line of defence applied to EVERY ticker-bearing alert, on top of the
+# per-scanner cooldowns above. Those cover accumulation, grants, squeeze and
+# borrow, but cluster, insider buy/sell, activist and dilution alerts had none —
+# GWRS posted three cluster cards and IDAI three in a single afternoon.
+#
+# Same ticker, same signal, inside this window: suppressed.
+ALERT_COOLDOWN_HOURS = 12
+
+# …unless the alert is materially stronger than the one that was posted. A
+# cooldown that silences genuinely new information is a worse failure than a
+# duplicate, so a big jump in score always gets through.
+ALERT_ESCALATION_POINTS = 15

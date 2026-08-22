@@ -121,6 +121,21 @@ def _quiet_market(ticker):
         return {}
 
 
+def _gate(ticker, kind, score=None):
+    """
+    Channel volume guard. False means "do not post this".
+
+    Checked at the top of every ticker-bearing alert so no scanner can flood the
+    channel by re-detecting the same thing on consecutive scans. Alerts without
+    a ticker are never gated.
+    """
+    from data import performance
+    ok, why = performance.should_post(ticker, kind, score)
+    if not ok:
+        print(f"  [alert] suppressed {kind} for {ticker}: {why}")
+    return ok
+
+
 def _append_flag(fields, ticker, market=None, score=None, kind="alert", company=""):
     f = _flag(ticker, market, score, kind, company)
     if f:
@@ -199,6 +214,8 @@ def post_insider_sell(
     score: int | None = None,
     sig_factors: list[str] | None = None,
 ) -> None:
+    if not _gate(ticker, "insider_sell", score):
+        return
     is_plan          = details["is_10b5_plan"]
     is_exercise_dump = txn.get("is_exercise_dump", False)
     pct_sold         = txn.get("pct_sold") or 0.0
@@ -261,6 +278,8 @@ def post_insider_sell(
 
 
 def post_cluster_sell(ticker: str, company: str, sells: list[dict], edgar_url: str) -> None:
+    if not _gate(ticker, "cluster_sell", None):
+        return
     total = sum(s["value"] for s in sells)
 
     sell_lines = "\n".join(
@@ -291,6 +310,8 @@ def post_cluster_sell(ticker: str, company: str, sells: list[dict], edgar_url: s
 
 
 def post_cluster_buy(ticker: str, company: str, buys: list[dict], edgar_url: str) -> None:
+    if not _gate(ticker, "cluster", None):
+        return
     total = sum(b["value"] for b in buys)
 
     buy_lines = "\n".join(
@@ -327,6 +348,8 @@ def post_squeeze(
     borrow_rate: float | None,
     factors: list[str],
 ) -> None:
+    if not _gate(ticker, "squeeze", score):
+        return
     factor_text = (
         "\n".join(f"• {f}" for f in factors)
         if factors else
@@ -368,6 +391,8 @@ def post_squeeze(
 
 
 def post_high_borrow(ticker: str, rate: float, market: dict) -> None:
+    if not _gate(ticker, "high_borrow", None):
+        return
     short_pct = market.get("short_pct_float")
     float_sh  = market.get("float_shares")
 
@@ -809,6 +834,8 @@ def post_lookup(
 
 
 def post_activist(ticker: str, company: str, filing: dict) -> None:
+    if not _gate(ticker, "activist", None):
+        return
     embed = {
         "author":      {"name": company},
         "title":       f"🔵 Activist Filing — ${ticker}",

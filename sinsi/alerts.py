@@ -51,6 +51,9 @@ class InsiderBuyAlert:
     is_director_special: bool = False
     is_discovery:        bool = False
 
+    # Set by post(): True when this alert established the ticker's first flag.
+    was_first_flag:      bool = False
+
     # ── Tier ───────────────────────────────────────────────────────────────────
 
     def tier(self) -> tuple[str, str]:
@@ -424,12 +427,41 @@ class InsiderBuyAlert:
 
         return embed, _buttons(*btns)
 
-    def post(self) -> None:
-        """Post this alert to Discord."""
-        from discord_bot import _post
+    def kind(self) -> str:
+        """Which signal is carrying this alert — used for flag stats and gating."""
+        if self.is_director_special:
+            return "director"
+        if self.is_cluster and self.cluster_buys:
+            return "cluster"
+        if self.is_accumulating():
+            return "accumulation"
+        return "discovery" if self.is_discovery else "insider_buy"
+
+    def post(self) -> bool:
+        """
+        Post this alert and record the flag. Returns False if the guard held it.
+
+        Gating, posting and recording are deliberately one operation. Splitting
+        them — posting here and recording in the caller — is what let the two
+        drift apart: the volume guard reads the recorded history, so a path that
+        posted without recording was silently never rate-limited at all.
+        """
+        from data import performance
+        from discord_bot import _gate, _post
+
+        kind = self.kind()
+        if not _gate(self.ticker, kind, self.score):
+            return False
+
         embed, components = self.render()
         channel = "discovery" if self.is_discovery else "insider_buy"
         _post(channel, embed, components)
+
+        self.was_first_flag = performance.note_alert(
+            self.ticker, self.market.get("price"), self.score, kind,
+            company=self.company,
+        )
+        return True
 
 
 # ── Shared formatting helpers (used by both Alert and discord_bot) ─────────────

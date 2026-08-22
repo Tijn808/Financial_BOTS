@@ -491,18 +491,10 @@ def run(state: dict) -> None:
             is_discovery        = True,
             prior_flag          = copy.deepcopy(performance.get_flag(state, ticker) or {}),
         )
-        alert.post()
-
-        kind = ("director" if is_director_special
-                else "cluster" if alert.is_cluster
-                else "accumulation" if alert.is_accumulating()
-                else "discovery")
-        first = performance.record_flag(
-            state, ticker, market.get("price"), score, kind,
-            insider=details.get("owner_name", ""), company=details.get("company", ticker),
-        )
-        if first:
-            px = market.get("price")
-            print(f"  [discovery] First flag for {ticker}"
-                  + (f" at ${px:.2f}" if px else " (price unavailable)"))
-        time.sleep(1)
+        # post() gates, sends and records the flag as one operation.
+        if alert.post():
+            if alert.was_first_flag:
+                px = market.get("price")
+                print(f"  [discovery] First flag for {ticker}"
+                      + (f" at ${px:.2f}" if px else " (price unavailable)"))
+            time.sleep(1)

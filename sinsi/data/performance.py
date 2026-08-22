@@ -77,6 +77,9 @@ def record_flag(
     entry["alert_count"] = entry.get("alert_count", 0) + 1
     entry["alerts"].append({
         "date":    _today(),
+        # Full timestamp, so the volume guard can work in hours rather than
+        # whole days. Older records have only "date" and fall back to it.
+        "ts":      datetime.now(timezone.utc).isoformat(),
         "price":   price,
         "score":   score,
         "kind":    kind,
@@ -290,6 +293,53 @@ BEARISH_KINDS = {"insider_sell", "cluster_sell", "dilution"}
 
 def is_bearish(kind: str | None) -> bool:
     return (kind or "") in BEARISH_KINDS
+
+
+def should_post(ticker: str | None, kind: str, score: int | None = None) -> tuple[bool, str]:
+    """
+    Volume guard: has this exact ticker+signal already been posted recently?
+
+    Applies to every alert type, including the ones that had no rate limit of
+    their own — cluster, insider buy/sell, activist and dilution. Without it a
+    single company can fill the channel by tripping the same detector on
+    consecutive scans.
+
+    An alert materially stronger than the one already posted always gets
+    through: silencing genuinely new information is a worse failure than showing
+    a duplicate.
+    """
+    import config
+
+    if _STATE is None or not ticker:
+        return True, ""
+
+    entry = get_flag(_STATE, ticker)
+    if not entry:
+        return True, "first alert"
+
+    prior = [a for a in entry.get("alerts", []) if a.get("kind") == kind]
+    if not prior:
+        return True, f"first {kind} alert"
+
+    last = prior[-1]
+    stamp = last.get("ts") or last.get("date")
+    try:
+        when = datetime.fromisoformat(stamp)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        hours = (datetime.now(timezone.utc) - when).total_seconds() / 3600
+    except (ValueError, TypeError):
+        return True, "no usable timestamp"
+
+    if hours >= config.ALERT_COOLDOWN_HOURS:
+        return True, f"{hours:.0f}h since last {kind}"
+
+    prev_score = last.get("score") or 0
+    if score and score >= prev_score + config.ALERT_ESCALATION_POINTS:
+        return True, f"score {score} vs {prev_score} previously"
+
+    return False, (f"{kind} posted {hours:.1f}h ago "
+                   f"(cooldown {config.ALERT_COOLDOWN_HOURS}h)")
 
 
 def flag_field(ticker: str | None, current_price: float | None) -> dict | None:

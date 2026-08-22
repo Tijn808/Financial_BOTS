@@ -279,22 +279,16 @@ def _scan_company(ticker: str, cik: str, state: dict, seed_budget: list[int] | N
                 f"    → Buy (score {score}): {details['owner_name']} "
                 f"({details['role']}) ${txn['value']:,.0f}"
             )
-            alert.post()
-
-            # Record the price at the moment of the call. Done after post() so a
-            # failed post does not leave a flag with no alert behind it.
-            kind = ("cluster" if alert.is_cluster
-                    else "accumulation" if alert.is_accumulating()
-                    else "insider_buy")
-            first = performance.record_flag(
-                state, ticker, market.get("price"), score, kind,
-                insider=details["owner_name"], company=details["company"],
-            )
-            if first:
-                px = market.get("price")
-                print(f"    → First flag for {ticker}"
-                      + (f" at ${px:.2f}" if px else " (price unavailable)"))
-            time.sleep(1)
+            # Record the price at the moment of the call, but only if the alert
+            # was actually sent — the volume guard can hold it back, and a flag
+            # for a card nobody saw would inflate the alert count.
+            # post() gates, sends and records the flag as one operation.
+            if alert.post():
+                if alert.was_first_flag:
+                    px = market.get("price")
+                    print(f"    → First flag for {ticker}"
+                          + (f" at ${px:.2f}" if px else " (price unavailable)"))
+                time.sleep(1)
 
             # SINSI × TINA bridge: check if this ticker is also held institutionally
             try:
