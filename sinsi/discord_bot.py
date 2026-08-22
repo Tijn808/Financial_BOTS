@@ -90,6 +90,22 @@ def _flag(ticker, market=None, score=None, kind="alert", company=""):
     return field
 
 
+# Acronyms .title() would otherwise mangle — "IV SMALLPOX" became "Iv Smallpox".
+_KEEP_UPPER = {"IV", "R&D", "US", "USA", "IT", "DOD", "NASA", "HHS", "SBIR", "STTR",
+               "AI", "ML", "GPS", "UAV", "III", "II", "IDIQ", "BPA", "NAICS", "PSC"}
+
+
+def _smart_title(text):
+    """Title-case a government description without destroying its acronyms."""
+    if not text:
+        return ""
+    out = []
+    for w in str(text).split():
+        core = w.strip("(),;:")
+        out.append(w if core.upper() in _KEEP_UPPER and core.isupper() else w.title())
+    return " ".join(out)
+
+
 def _quiet_market(ticker):
     """
     Market data for an alert type that was not given any.
@@ -918,6 +934,7 @@ def post_grant_alert(
     factors: list[str] | None = None,
     market: dict | None = None,
     confidence: str = "none",
+    detail: dict | None = None,
 ) -> None:
     """Post a federal contract/grant award to the grants Discord channel.
 
@@ -1018,15 +1035,85 @@ def post_grant_alert(
     if ctype:
         fields.append({"name": "Award Type", "value": str(ctype).title(), "inline": True})
 
+    # ── Detail-endpoint fields ────────────────────────────────────────────────
+    # Everything below comes from the per-award endpoint and is unavailable in
+    # search results. Competition in particular changes how an award reads: a
+    # contract nobody else bid on is far more likely to renew.
+    detail = detail or award.get("_detail") or {}
+    if detail:
+        comp = []
+        offers = detail.get("offers_received")
+        if offers is not None:
+            comp.append(f"**{offers}** bidder(s)")
+        if detail.get("extent_competed_desc"):
+            comp.append(detail["extent_competed_desc"].title())
+        if detail.get("pricing"):
+            comp.append(detail["pricing"].title())
+        sa = (detail.get("set_aside") or "").strip().rstrip(".")
+        if sa and "NO SET ASIDE" not in sa.upper():
+            comp.append(f"Set-aside: {sa.title()}")
+        if comp:
+            fields.append({"name": "Competition", "value": " · ".join(comp), "inline": False})
+
+        money = []
+        if detail.get("base_and_options") and detail.get("base_exercised") is not None:
+            tot, used = detail["base_and_options"], detail["base_exercised"]
+            if tot and tot > 0 and abs(tot - used) > 1:
+                money.append(f"Exercised {_fmt_usd(used)} of {_fmt_usd(tot)} ceiling "
+                             f"(**{used/tot:.0%}**)")
+        if detail.get("subaward_count"):
+            money.append(f"{detail['subaward_count']} sub-award(s)")
+        if money:
+            fields.append({"name": "Options & Sub-awards", "value": " · ".join(money),
+                           "inline": False})
+
+        where = []
+        if detail.get("pop_city") or detail.get("pop_state"):
+            where.append("Work performed in **"
+                         + ", ".join(x for x in (detail.get("pop_city"),
+                                                 detail.get("pop_state")) if x) + "**")
+        if detail.get("recipient_city") or detail.get("recipient_state"):
+            where.append("HQ " + ", ".join(x for x in (detail.get("recipient_city"),
+                                                       detail.get("recipient_state")) if x))
+        if where:
+            fields.append({"name": "Location", "value": " · ".join(where), "inline": False})
+
+        if detail.get("major_program"):
+            fields.append({"name": "Programme",
+                           "value": _smart_title(detail["major_program"]),
+                           "inline": True})
+        if detail.get("date_signed"):
+            fields.append({"name": "Signed", "value": detail["date_signed"], "inline": True})
+        if detail.get("uei"):
+            fields.append({"name": "Entity ID (UEI)", "value": detail["uei"], "inline": True})
+        parent = detail.get("parent_name")
+        if parent and parent != detail.get("recipient_name"):
+            fields.append({"name": "Corporate Parent", "value": parent, "inline": False})
+        office = detail.get("awarding_office")
+        if office:
+            fields.append({"name": "Awarding Office", "value": office, "inline": False})
+
     # What the government is actually buying. PSC and NAICS separate a research
     # contract from commodity staffing on rows that otherwise look identical.
     psc   = (award.get("PSC") or {}) or {}
     naics = (award.get("NAICS") or {}) or {}
+    # The detail endpoint carries the full three-level PSC hierarchy; the search
+    # result has only the leaf. Prefer the richer form and fall back cleanly,
+    # rather than rendering both and repeating NAICS twice.
     work = []
-    if psc.get("description"):
-        work.append(f"**{psc['description'].title()}** (PSC {psc.get('code','')})")
-    if naics.get("description"):
-        work.append(f"{naics['description'].title()} (NAICS {naics.get('code','')})")
+    if detail.get("psc_base"):
+        work.append(f"**{_smart_title(detail['psc_base'])}**")
+        if detail.get("psc_top"):
+            work.append(f"↳ {_smart_title(detail['psc_top'])}"
+                        + (f" › {detail['psc_mid']}" if detail.get("psc_mid") else ""))
+        naics_line = detail.get("naics_base") or naics.get("description")
+        if naics_line:
+            work.append(f"{_smart_title(naics_line)} (NAICS {naics.get('code','')})".strip())
+    else:
+        if psc.get("description"):
+            work.append(f"**{_smart_title(psc['description'])}** (PSC {psc.get('code','')})")
+        if naics.get("description"):
+            work.append(f"{_smart_title(naics['description'])} (NAICS {naics.get('code','')})")
     if work:
         fields.append({"name": "What Was Bought", "value": "\n".join(work), "inline": False})
 

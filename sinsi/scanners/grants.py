@@ -273,6 +273,16 @@ def run(state: dict) -> None:
         except Exception:
             ctx["institutions"] = 0
 
+        # Full detail is fetched only for awards worth scoring seriously — one
+        # extra request each, and it carries competition data that materially
+        # changes the read on an award.
+        try:
+            from data import award_detail
+            ctx["detail"] = award_detail.fetch(award.get("generated_internal_id"))
+        except Exception:
+            ctx["detail"] = {}
+        award["_detail"] = ctx["detail"]
+
         score, factors = calc_grant_score(award, market, ctx)
 
         gate = (config.GRANT_MIN_SCORE_LEAD
@@ -303,6 +313,7 @@ def run(state: dict) -> None:
                 factors      = factors,
                 market       = market,
                 confidence   = ctx["confidence"],
+                detail       = ctx.get("detail") or {},
             )
             seen.append(award_id)
             seen_set.add(award_id)

@@ -17,6 +17,7 @@ and the old scanner threw away.
   Novelty     (0–20)  is this a NEW award, or a modification to an old one?
   Programme   (0–20)  PSC/NAICS work type and awarding office
   Commitment  (0–10)  committed contract dollars vs an unexercised ceiling
+  Competition (0–12)  could anyone else have won this? sole-source work renews
   Confluence  (0–10)  are insiders or institutions already positioned here?
 
 Impact is not merely the largest dimension — it gates the rest. The four
@@ -325,6 +326,44 @@ def calc_grant_score(
         if used >= 0.90:
             quality = max(0, quality - 8)
             factors.append(f"{used:.0%} already outlaid — contract nearly complete")
+
+    # ── Competition ───────────────────────────────────────────────────────────
+    # Only available from the award detail endpoint. How many companies could
+    # actually do this work is a durability question the dollar figure cannot
+    # answer: a contract with one bidder tends to renew, while a commodity
+    # recompete with a dozen bidders is revenue that can walk next cycle.
+    detail = ctx.get("detail") or {}
+    if detail:
+        from data.award_detail import is_sole_source, unexercised_ratio
+        offers = detail.get("offers_received")
+        if is_sole_source(detail):
+            quality += 8
+            if offers is not None and int(offers) <= 1:
+                factors.append(f"Only {offers} bidder — effectively sole-source 🏰")
+            else:
+                factors.append(f"Limited competition ({detail.get('extent_competed_desc','')})")
+        elif offers:
+            try:
+                n = int(offers)
+                if n >= 5:
+                    factors.append(f"{n} bidders — commodity work, recompete risk")
+                else:
+                    quality += 3
+                    factors.append(f"{n} bidders")
+            except (TypeError, ValueError):
+                pass
+
+        pricing = (detail.get("pricing") or "").upper()
+        if "FIRM FIXED" in pricing:
+            quality += 4
+            factors.append("Firm fixed price — margin is the company's to keep")
+        elif "COST" in pricing:
+            factors.append(f"{pricing.title()} — margin capped by the cost structure")
+
+        unex = unexercised_ratio(detail)
+        if unex is not None and unex > 0.25:
+            factors.append(f"{unex:.0%} of the ceiling is unexercised options — "
+                           f"not committed")
 
     # ── Confluence ────────────────────────────────────────────────────────────
     if ctx.get("insider_flagged"):
