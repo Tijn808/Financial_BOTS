@@ -1,0 +1,15 @@
+[Unit]
+Description=NORA News Scanner
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/tijn-saes/Documents/BOT/news
+ExecStart=/home/tijn-saes/Documents/BOT/.venv/bin/python -u main.py
+Restart=always
+RestartSec=30
+StandardOutput=append:/home/tijn-saes/Documents/BOT/news/scanner-logs.txt
+StandardError=append:/home/tijn-saes/Documents/BOT/news/scanner-logs.txt
+
+[Install]
+WantedBy=default.target
