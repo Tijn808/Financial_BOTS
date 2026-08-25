@@ -5,7 +5,7 @@ Replaces the flat dollar threshold. Five dimensions:
 
   Conviction   (0–40): how much skin is this insider putting in relative to themselves?
   Materiality  (0–35): how much does this buy matter to the company's size?
-  Role         (0–25): how informed is this insider likely to be?
+  Role         (0–15): how informed is this insider likely to be?
   Accumulation (0–30): has this insider been buying repeatedly, not just once?
   Cluster      (0–25): are several DIFFERENT insiders buying in the same window?
 

@@ -1,77 +1,125 @@
-# SINSI × TINA × MARGOT
+# Financial Information Bots
 
-Three bots running 24/7, watching different parts of the market and posting to Discord when something worth looking at shows up.
+Bots that watch different corners of the public-filing record and post to Discord
+when something worth looking at shows up. Everything is scored before it posts —
+the goal is a channel you actually read, not a firehose.
+
+| Bot | Watches | Roughly |
+|---|---|---|
+| **SINSI** | SEC filings for a watchlist + all of EDGAR | a few alerts/week |
+| **TINA** | 13F institutional holdings | quarterly, in bursts |
+| **MARGOT** | Federal contracts and grants | ~1 alert/week |
+
+MARGOT runs inside the SINSI scanner process — there is no separate service.
 
 ---
 
 ## SINSI — SEC EDGAR scanner
 
-Watches a watchlist of small and mid cap stocks for anything filed with the SEC. Every Form 4 gets scored before an alert goes out — not just filtered by dollar value. A $50K buy by a CEO doubling their stake in a $30M company is a stronger signal than a $500K buy by a director in a large cap, and the scoring reflects that.
+Every Form 4 is scored before an alert goes out, not just filtered by dollar
+value. A $50K buy by a CEO doubling their stake in a $30M company is a stronger
+signal than a $500K buy by a director at a large cap, and the scoring reflects
+that.
 
-**What it watches:**
+**What it watches**
 
-- **Insider buys and sells** — every Form 4 on a watchlist ticker, scored for conviction, materiality, and role
-- **Cluster buys / sells** — two or more insiders filing in the same 7-day window
-- **Squeeze setups** — composite score across short float, days to cover, borrow rate, float size, and insider ownership
-- **Activist filings** — new 13D/13G filings (someone crossed 5% and may be pushing for change)
-- **Dilution warnings** — S-1, S-3, 424B prospectuses (a 424B means shares are being sold right now)
-- **Discovery** — broad scan across all of EDGAR every cycle, surfaces significant executive buys outside the watchlist
+- **Insider buys and sells** — scored for conviction, materiality, role,
+  accumulation and cluster
+- **Accumulation** — one insider buying repeatedly over months
+- **Cluster buys / sells** — several *different* insiders inside a 10-day window
+- **Squeeze setups** — short float, days to cover, borrow rate, float size,
+  insider ownership
+- **Activist filings** — new 13D/13G (someone crossed 5%)
+- **Dilution warnings** — S-1, S-3, 424B (a 424B means shares are selling now)
+- **Discovery** — broad scan across all of EDGAR, surfaces buys outside the
+  watchlist
 
-**Slash commands:**
+**Flag tracking.** Every alert records the price at the moment it fired, so
+alert quality can be measured afterwards instead of guessed at. `--flagged`
+shows the move since each flag, broken down by signal type and score band. A
+ticker that alerts twice adds itself to the watchlist.
+
+**Slash commands**
 
 | Command | What it does |
 |---|---|
-| `/lookup TICKER` | Full snapshot — price, float, short %, borrow rate, squeeze score, recent insider activity |
-| `/add TICKER` | Adds a ticker to the watchlist |
+| `/lookup TICKER` | Price, float, short %, borrow rate, squeeze score, recent insider activity |
+| `/add TICKER` | Add a ticker to the watchlist |
 | `/remove` | Dropdown to remove a ticker |
-| `/list` | Shows the current watchlist |
+| `/list` | Show the watchlist |
 | `/perf` | Price performance since each ticker was added |
-| `/scores` | Current squeeze scores with contributing factors |
-| `/filter` | View and edit discovery scanner filters |
+| `/scores` | Squeeze scores with contributing factors |
+| `/filter` | View and edit discovery filters |
 
-Right-click any message containing `$TICKER` → Apps → **Lookup in SINSI** for a quick snapshot without typing.
+CLI extras: `main.py --flagged` (what was flagged and what it did since),
+`--flagged --no-refresh` (stored prices, no API calls).
+
+Right-click any message containing `$TICKER` → Apps → **Lookup in SINSI**.
 
 ---
 
 ## TINA — 13F institutional holdings tracker
 
-TINA watches a set of followed funds and scans their 13F filings as soon as they hit EDGAR. When a new quarterly filing comes in it diffs the holdings against the previous quarter, scores new positions, and posts what changed.
+Scans followed funds' 13F filings as they hit EDGAR, diffs against the previous
+quarter, and posts what changed. The interesting alerts are where several funds
+enter the same small-cap in one quarter without knowing about each other.
 
-The interesting alerts are the ones where multiple funds enter the same small-cap position in the same quarter without knowing about each other — that's the pile-in signal.
-
-**What it watches:**
-
-- **New positions** — funds entering a ticker they didn't hold last quarter
-- **Adds and trims** — significant size changes to existing positions
-- **Exits** — full position closes
-- **Overlap enters** — a new entry that's already held by two or more other followed funds
-- **Pile-in alerts** — a new entry where 2+ funds now hold the same small-cap (≤$2B market cap) this quarter
-- **Emergent consensus** — when three or more funds all enter the same ticker in the same period
-
-**Slash commands:**
+- **New positions**, **adds/trims**, **exits**
+- **Overlap enters** — a new entry already held by 2+ other followed funds
+- **Pile-in** — 2+ funds now hold the same small-cap (≤$2B) this quarter
+- **Emergent consensus** — 3+ funds enter the same ticker in one period
 
 | Command | What it does |
 |---|---|
-| `/holdings FUND` | Shows current holdings for a followed fund |
-| `/overlap` | Tickers held by two or more followed funds simultaneously |
-| `/lookup TICKER` | Check which followed funds hold a ticker |
-| `/funds` | List all followed funds |
+| `/holdings FUND` | Current holdings for a followed fund |
+| `/overlap` | Tickers held by two or more followed funds |
+| `/lookup TICKER` | Which followed funds hold a ticker |
+| `/funds` | List followed funds |
 
 ---
 
 ## MARGOT — Federal awards scanner
 
-MARGOT pings when a new federal contract or grant above $5M is published to USASpending.gov. Runs every two hours, covers both contracts (DoD, NASA, DHS procurement) and grants (NIH, SBIR/STTR, R&D). Posts to a dedicated `#grants` channel.
+Posts to a dedicated `#grants` channel. The hard part is not finding awards,
+it is discarding them: in a live 30-day sample, 1,561 awards produced 1 alert.
+
+**The recipient must be a listed company.** Most federal money goes to national
+laboratory operating LLCs, universities and nonprofits — untradeable, and the
+overwhelming majority of the feed. Recipient resolution is therefore the primary
+filter, not an enrichment step.
+
+**Size alone is the wrong yardstick.** Measured on real awards:
+
+| | Award | Annualised vs revenue | |
+|---|---:|---:|---|
+| SIGA | $627M | 106% | transformative |
+| Booz Allen | $1,176M | ~1% | routine |
+| Boeing | $22,442M | <1% | noise |
+
+Boeing's is the largest by dollars and the least significant by impact — it runs
+32.9 years and is 12% outlaid. Awards are annualised over their period of
+performance and measured against **revenue** before anything else counts.
+
+**Amendments to old contracts are dropped.** USASpending re-surfaces an award
+every time it is modified, and only ~4% of returned rows have actually just
+begun. Contracts signed more than two years ago are discarded unless the award
+is worth over 25% of the recipient's annual revenue.
+
+Cards carry the score and its reasoning, annualised value, period of
+performance, how much has actually been paid out, competition (a contract with
+one bidder tends to renew), what was bought via PSC/NAICS, and the company's
+own 8-K if one was filed near the award — read to confirm it is genuinely
+contract-related rather than assumed from its date.
 
 ---
 
 ## Setup
 
-Python 3.11+, two Discord bots (one for SINSI, one for TINA), and a set of webhook URLs.
+Python 3.11+, two Discord bots (one for SINSI, one for TINA), and webhook URLs.
 
 ```bash
 git clone <repo>
-cd BOT
+cd financial-information-bots
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
@@ -87,22 +135,19 @@ DISCORD_GRANTS_WEBHOOK_URL=  # MARGOT — #grants channel webhook
 
 **tina/.env**
 ```
-DISCORD_WEBHOOK_URL=         # TINA alert channel webhook
-DISCORD_BOT_TOKEN=           # TINA slash command bot token
+DISCORD_WEBHOOK_URL=
+DISCORD_BOT_TOKEN=
 ALLOWED_CHANNEL_ID=
 ```
 
-Run all four processes (or use the systemd services in `.config/systemd/user/`):
+Four processes, or the systemd user services:
 
 ```bash
-cd sinsi && python main.py   # SINSI scanner
+cd sinsi && python main.py   # SINSI scanner (MARGOT runs inside this)
 cd sinsi && python bot.py    # SINSI slash commands
-
-cd tina && python main.py    # TINA scanner
-cd tina && python bot.py     # TINA slash commands
+cd tina  && python main.py   # TINA scanner
+cd tina  && python bot.py    # TINA slash commands
 ```
-
-MARGOT runs inside the SINSI scanner — no separate process needed.
 
 ---
 
@@ -110,38 +155,27 @@ MARGOT runs inside the SINSI scanner — no separate process needed.
 
 ### Insider buy score (0–100)
 
-A flat dollar threshold misses the point. The score normalises for company size and what the insider is actually risking.
+Five dimensions. Conviction, Materiality and Role describe a single
+transaction; Accumulation and Cluster describe patterns across time and people.
 
-**Conviction (up to 40 pts)** — what the insider is risking relative to themselves
+**Conviction (up to 40)** — what the insider is risking relative to themselves.
+Position increase is measured across the accumulation window when there is
+history, not just this one transaction, because a 1% add repeated forty times is
+not the same as a single 1% add.
 
 | Factor | Points |
 |---|---|
-| Position increase > 10% | 4 |
-| Position increase > 25% | 9 |
-| Position increase > 50% | 14 |
-| Position increase > 100% (doubled) | 20 |
-| Position increase > 200% | 25 |
-| First-ever open market purchase | 22 |
+| Position +10% / +25% / +50% / +100% / +200% | 4 / 9 / 14 / 20 / 25 |
+| First-ever open-market purchase | 22 |
 | Discretionary (not a 10b5-1 plan) | +10 |
-| Buying within 20% of 52W low | +5 |
-| Buying within 10% of 52W low | +10 |
+| Buying within 20% / 10% of the 52-week low | +5 / +10 |
 
-**Materiality (up to 35 pts)** — how significant is this buy relative to the company
+**Materiality (up to 35)** — buy value against market cap, float value and
+average daily volume. Withheld entirely when the Form 4's share basis disagrees
+with the market data, which happens for ADR issuers where the filing counts
+ordinary shares and the quote is in ADS terms.
 
-| Factor | Points |
-|---|---|
-| Buy = 0.1% of market cap | 4 |
-| Buy = 0.5% of market cap | 8 |
-| Buy = 1% of market cap | 12 |
-| Buy = 2%+ of market cap | 15 |
-| Buy = 0.1% of float value | 3 |
-| Buy = 0.5% of float value | 7 |
-| Buy = 1%+ of float value | 10 |
-| Buy = 0.5x avg daily volume | 3 |
-| Buy = 2x avg daily volume | 6 |
-| Buy = 5x+ avg daily volume | 10 |
-
-**Role (up to 15 pts)**
+**Role (up to 15)**
 
 | Role | Points |
 |---|---|
@@ -150,23 +184,71 @@ A flat dollar threshold misses the point. The score normalises for company size 
 | Director | 7 |
 | Other officer | 5 |
 
-Score tiers: below 30 = filtered, 30–49 = notable, 50–69 = strong, 70+ = exceptional.
+**Accumulation (up to 30)** — *one* insider buying repeatedly. Counted in
+distinct buy **days**, not filings: a Form 4 split across ten line items is one
+decision. Scores persistence, cumulative dollars against market cap, months
+spanned, and whether they are averaging down or buying while underwater.
+Discounted when the pattern is a 10b5-1 programme, since a scheduled plan is
+metronomic by construction.
+
+**Cluster (up to 25)** — several *different* insiders inside the window.
+Counted per person, so one insider filing five times is one cluster member.
+Scores distinct insiders, combined size, seniority mix (a CEO and an outside
+director is stronger corroboration than two people from the same office), and
+how tightly the buys are grouped.
+
+Tiers: below 30 filtered, 30–49 notable, 50–69 strong, 70+ exceptional.
 
 ### Insider sell classification
 
-Insiders sell for all kinds of reasons but only buy for one. The pipeline only scores code S (open-market sale). Tax withholding (F), gifts (G), and tender offers (U) are dropped before scoring. Exercise-and-dump detection catches option exercises (M) paired with a same-filing sale — those get a 15-point penalty.
+Insiders sell for many reasons and buy for one. Only code S (open-market sale)
+is scored. Tax withholding (F), gifts (G) and tender offers (U) are dropped
+before scoring. Exercise-and-dump — an option exercise (M) paired with a
+same-filing sale — takes a 15-point penalty.
+
+### Federal award score (0–100)
+
+Impact (0–40) **gates** the rest: the supporting dimensions are multiplied by
+how material the award is, reaching full weight around 15% of annual revenue.
+Without that, a prestigious contract at a giant company outranked a
+transformative one at a small company.
+
+| Dimension | Max | Measures |
+|---|---:|---|
+| Impact | 40 | annualised value vs revenue (market cap as fallback) |
+| Novelty | 20 | a new award, or an amendment to an old one |
+| Programme | 20 | PSC/NAICS work type and awarding office |
+| Commitment | 10 | committed dollars vs an unexercised ceiling |
+| Competition | 12 | sole-source work renews; commodity recompetes walk |
+| Confluence | 10 | insiders or institutions already positioned here |
+
+Tiers: 55+ exceptional, 35+ strong, 25+ notable. Gates are calibrated to the
+observed distribution rather than round numbers.
 
 ### Squeeze score (0–100)
 
-| Factor | Max pts |
-|---|---|
+| Factor | Max |
+|---|---:|
 | Short float % | 25 |
 | Days to cover | 20 |
 | Borrow rate | 20 |
 | Float size | 20 |
 | Insider ownership | 15 |
 
-50+ triggers a Squeeze Setup alert. The score is also shown on every insider buy alert and `/lookup`.
+50+ triggers a Squeeze Setup alert; the score also appears on insider buy
+alerts and `/lookup`.
+
+---
+
+## Keeping the channel readable
+
+- **Per-ticker volume guard** — same ticker, same signal inside 12 hours is
+  suppressed, unless the new alert scores 15+ points higher
+- **Accumulation cooldown** — 21 days, unless cumulative buying doubles
+- **Federal awards** — 7 days per company, strongest award only
+- **Squeeze / borrow** — 24h / 12h
+- **State is checkpointed mid-cycle**, so a restart or crash cannot resurrect an
+  alert that was already sent
 
 ---
 
@@ -174,12 +256,11 @@ Insiders sell for all kinds of reasons but only buy for one. The pipeline only s
 
 | Data | Source |
 |---|---|
-| Insider filings | SEC EDGAR submissions API |
+| Insider filings, 13F, dilution | SEC EDGAR submissions API |
 | Activist filings | SEC EDGAR full-text search (EFTS) |
-| Dilution filings | SEC EDGAR submissions API |
-| 13F institutional holdings | SEC EDGAR |
+| Company 8-K disclosure | SEC EDGAR submissions API |
 | CUSIP → ticker | OpenFIGI (US-exchange listings only) |
-| Short interest and float | Finviz (FINRA bi-monthly data) |
+| Company name → ticker | EDGAR `company_tickers_exchange.json` |
+| Price, volume, market cap, revenue, short interest, float | Finviz |
 | Borrow rate | iborrowdesk.com (Interactive Brokers data) |
-| Price, volume, market cap | Finviz screener |
-| Federal awards | USASpending.gov public API |
+| Federal awards | USASpending.gov public API (search + per-award detail) |
