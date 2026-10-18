@@ -2813,6 +2813,19 @@ async def slash_resume(interaction: discord.Interaction):
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 def _sigterm_handler(signum, frame):
+    """
+    Shut down politely when systemd asks.
+
+    Raising SystemExit here lands inside the running event loop, usually
+    mid-websocket-close, and the interrupted shutdown prints a page of
+    tracebacks on every single restart. They are harmless and that is exactly
+    the problem: noise that looks like failure is how a real failure goes
+    unnoticed. Asking the client to close lets discord.py hang up properly.
+    """
+    loop = getattr(client, "loop", None)
+    if loop is not None and loop.is_running():
+        loop.call_soon_threadsafe(lambda: loop.create_task(client.close()))
+        return
     raise SystemExit(0)
 
 
