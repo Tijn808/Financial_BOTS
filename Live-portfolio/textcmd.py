@@ -52,6 +52,47 @@ _FIELDS = {
 _TICKER = re.compile(r"^\$?([A-Za-z][A-Za-z.\-]{0,5})$")
 _NUMBER = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)$")
 
+# Markdown and mentions wrapped around a request. People bold things, reply
+# with an @, quote each other and finish with a rocket, and a request that
+# silently does nothing because of a trailing emoji is the exact failure this
+# whole feature exists to prevent.
+_MENTION  = re.compile(r"^<[@#][!&]?\d+>$")
+_EMOJI_ID = re.compile(r"^<a?:\w+:\d+>$")
+_SHORT    = re.compile(r"^:[\w+-]+:$")
+_WORDISH  = re.compile(r"[0-9A-Za-z$@]")
+
+
+def _decoration(token: str) -> bool:
+    """
+    A token carrying no instruction: an emoji, a mention, a bare symbol.
+
+    A lone question mark is deliberately not decoration. "buy AAPL 10 ?" is
+    a question with a space in it, and dropping the mark before the question
+    is noticed would turn it into an order.
+    """
+    if "?" in token:
+        return False
+    return bool(_MENTION.match(token) or _EMOJI_ID.match(token)
+                or _SHORT.match(token) or not _WORDISH.search(token))
+
+
+def _undecorate(line: str) -> str:
+    """
+    Peel off quoting, mentions, emoji and emphasis without touching what is
+    inside. The emoji have to go before the emphasis is matched, or a bolded
+    line that ends in a rocket never looks bolded: "**buy AAPL 10** 🚀" does
+    not start and end with the same marker until the rocket is gone.
+    """
+    line = line.strip()
+    while line[:1] == ">":
+        line = line[1:].lstrip()                    # a quoted reply, nested
+    line = " ".join(t for t in line.split() if not _decoration(t))
+    for wrap in ("```", "``", "`", "***", "**", "*", "___", "__", "_"):
+        while (line.startswith(wrap) and line.endswith(wrap)
+               and len(line) > 2 * len(wrap)):
+            line = line[len(wrap):-len(wrap)].strip()
+    return line
+
 
 @dataclass(frozen=True)
 class TextRequest:
@@ -99,11 +140,19 @@ def parse(text: str) -> TextRequest | Problem | None:
     # One request per message. A line break means they moved on to prose.
     # splitlines() on an empty string gives nothing at all, so this has to be
     # guarded rather than indexed: a message of pure whitespace is common.
-    raw = next(iter(raw.splitlines()), "").strip()
+    raw = _undecorate(next(iter(raw.splitlines()), ""))
     if not raw:
         return Problem("Nothing after the !.") if explicit else None
 
+    # A question is not an instruction. "buy AAPL 10?" is somebody asking,
+    # and a question mark is the clearest signal of that in the language.
+    if raw.endswith("?"):
+        return Problem("That reads as a question.") if explicit else None
+    raw = raw.rstrip(".!,;")
+
     tokens = raw.split()
+    if not tokens:
+        return Problem("Nothing but decoration there.") if explicit else None
     verb   = _VERBS.get(tokens[0].lower().rstrip(":"))
     if verb is None:
         return None             # not addressed to us at all, either way

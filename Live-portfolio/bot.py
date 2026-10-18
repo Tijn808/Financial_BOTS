@@ -77,6 +77,13 @@ def _check_channel(interaction: discord.Interaction) -> bool:
     return interaction.channel_id == ALLOWED_CHANNEL_ID
 
 
+# A message typed as an inline reply is type 19, not 0, and people reply
+# constantly. Filtering to `default` alone silently dropped any request sent
+# as a reply, live and on recovery both. Joins, pins and slash-command
+# wrappers stay excluded, which is the point of filtering at all.
+_HUMAN_MESSAGE = (discord.MessageType.default, discord.MessageType.reply)
+
+
 def _has_role_name(user, role: str) -> bool:
     """
     Blank role means anyone, matching TRADER_ROLE's documented meaning.
@@ -830,7 +837,7 @@ class PaperBot(discord.Client):
             return
         if ALLOWED_CHANNEL_ID and message.channel.id != ALLOWED_CHANNEL_ID:
             return
-        if message.type is not discord.MessageType.default:
+        if message.type not in _HUMAN_MESSAGE:
             return
 
         await asyncio.to_thread(paper.mark_online, message.id)
@@ -895,10 +902,22 @@ class PaperBot(discord.Client):
         last_id = data.get("last_seen_message_id")
         since, hours_away = await asyncio.to_thread(paper.absence)
 
+        # Read forward in pages until the channel runs out. One page is the
+        # normal case; the loop matters because reading only the first page of
+        # a long backlog scans the wrong end of it, leaving the recent
+        # requests unseen while the stale ones get reported.
+        messages, truncated = [], False
         try:
-            after    = discord.Object(id=int(last_id)) if last_id else None
-            messages = [m async for m in channel.history(
-                limit=config.RECOVER_SCAN_LIMIT, after=after, oldest_first=True)]
+            after = discord.Object(id=int(last_id)) if last_id else None
+            for _ in range(config.RECOVER_MAX_PAGES):
+                page = [m async for m in channel.history(
+                    limit=config.RECOVER_SCAN_LIMIT, after=after, oldest_first=True)]
+                messages += page
+                if len(page) < config.RECOVER_SCAN_LIMIT:
+                    break
+                after = discord.Object(id=page[-1].id)
+            else:
+                truncated = True
         except Exception as e:
             print(f"  [catch-up] could not read history: {e}", file=sys.stderr)
             return
@@ -908,7 +927,7 @@ class PaperBot(discord.Client):
         newest = max((m.id for m in messages), default=None)
 
         theirs = [m for m in messages
-                  if not m.author.bot and m.type is discord.MessageType.default]
+                  if not m.author.bot and m.type in _HUMAN_MESSAGE]
         readable = await self._settle_content(theirs)
 
         if not readable:
@@ -936,6 +955,16 @@ class PaperBot(discord.Client):
 
         if newest:
             await asyncio.to_thread(paper.mark_online, newest)
+
+        if truncated:
+            await self._post(discord.Embed(
+                title       = "There was more than I could read back",
+                description = ("The channel had more messages than the catch-up "
+                               "reads in one go, so the oldest part of the "
+                               "backlog was skipped. Anything you typed that is "
+                               "not below needs sending again."),
+                color       = COLORS["refused"],
+            ))
 
         if queued or refused or stale:
             await self._catch_up_post(since, hours_away, queued, refused, stale)
@@ -982,6 +1011,12 @@ class PaperBot(discord.Client):
         that no longer exists is how the queue ends up promising more than the
         account holds.
         """
+        # The same gate as a live request. Without this, being away would be
+        # a way around the trader role rather than a delay.
+        if not _has_role_name(message.author, config.TRADER_ROLE):
+            return (f"`{textcmd.describe(parsed)}` — "
+                    f"{message.author.display_name} has no trader role"), False
+
         quantity = parsed.quantity
         if parsed.closing:
             held = await asyncio.to_thread(

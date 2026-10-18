@@ -194,8 +194,11 @@ def main() -> int:
                               headers=H, timeout=10).json()
     except Exception:
         recent = []
+    # 0 is an ordinary message and 19 is an inline reply; both are a person
+    # typing. Anything else is a join notice or a system message.
     theirs = [m for m in recent if isinstance(m, dict)
-              and not m.get("author", {}).get("bot") and m.get("type") == 0]
+              and not m.get("author", {}).get("bot")
+              and m.get("type") in (0, 19)]
     if not config.TEXT_REQUESTS:
         note("TEXT_REQUESTS is off — nothing typed while the bot is away is "
              "recoverable, by design")

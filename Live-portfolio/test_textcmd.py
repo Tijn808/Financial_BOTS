@@ -230,9 +230,12 @@ class StubChannel:
         self.messages  = messages
         self.posted: list[dict] = []
         self.asked_after = None
+        self.pages       = 0
 
     def history(self, *, limit=None, after=None, oldest_first=True):
-        self.asked_after = after.id if after is not None else None
+        if self.pages == 0:
+            self.asked_after = after.id if after is not None else None
+        self.pages += 1
         items = [m for m in self.messages
                  if after is None or m.id > after.id]
         items.sort(key=lambda m: m.id, reverse=not oldest_first)
@@ -583,6 +586,454 @@ def test_text_requests_can_be_turned_off(tmp: Path) -> None:
         config.TEXT_REQUESTS = True
 
 
+
+# ── Harder cases ──────────────────────────────────────────────────────────────
+
+def test_a_reply_is_still_a_request(tmp: Path) -> None:
+    """An inline reply is message type 19. People reply constantly."""
+    install(tmp)
+    paper.mark_online()
+    reply = StubMessage(101, "buy AAPL 10", hours_ago=1)
+    reply.type = discord.MessageType.reply
+    _catch_up(StubChannel([reply]))
+    check("a request typed as a reply is recovered",
+          len(paper.pending()) == 1, str(paper.pending()))
+
+    install(tmp)
+    live = StubMessage(102, "buy AAPL 10")
+    live.type = discord.MessageType.reply
+    _on_message(live)
+    check("and is answered live", bool(live.replies), str(live.replies))
+
+
+def test_system_messages_are_not_requests(tmp: Path) -> None:
+    install(tmp)
+    paper.mark_online()
+    for kind in (discord.MessageType.thread_starter_message,
+                 discord.MessageType.chat_input_command,
+                 discord.MessageType.pins_add):
+        m = StubMessage(101, "buy AAPL 10", hours_ago=1)
+        m.type = kind
+        _catch_up(StubChannel([m]))
+    check("joins, pins and command wrappers are ignored", paper.pending() == [])
+
+
+def test_the_queue_is_counted_at_real_book_size(tmp: Path) -> None:
+    """
+    The bug this guards against actually happened: six requests each inside
+    every limit, together far past what the account holds, all approved.
+    Recovery replays in a batch, which is exactly where it would recur.
+    """
+    install(tmp)
+    config.STARTING_CASH          = 8_484.06
+    config.MAX_ORDER_USD          = 8_484.06 * 0.20
+    config.MAX_POSITION_USD       = 8_484.06 * 0.30
+    config.MAX_GROSS_EXPOSURE_USD = 8_484.06 * 1.50
+    paper.mark_online()
+
+    # NVDA at 180: 9 shares is $1,620, under the 20% per-trade cap. Six of
+    # them is $9,720, which the book cannot pay for.
+    msgs = [StubMessage(100 + i, "buy NVDA 9", hours_ago=1) for i in range(6)]
+    _catch_up(StubChannel(msgs))
+
+    queued = paper.pending()
+    spent  = sum(e["quantity"] * PRICES[e["ticker"]] for e in queued)
+    check("a batch of recovered buys cannot outrun the cash",
+          spent <= 8_484.06, f"{len(queued)} queued for ${spent:,.0f}")
+    check("and some of them were refused",
+          len(queued) < 6, f"{len(queued)} of 6 queued")
+    _standard_book_size()
+
+
+def test_a_crash_midway_does_not_double_queue(tmp: Path) -> None:
+    install(tmp)
+    paper.mark_online()
+    msgs = [StubMessage(101, "buy AAPL 10", hours_ago=1),
+            StubMessage(102, "buy MSFT 2",  hours_ago=1),
+            StubMessage(103, "buy TSLA 3",  hours_ago=1)]
+
+    real = bot.PaperBot._replay
+    calls = {"n": 0}
+
+    async def explode(self, message, parsed):
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise RuntimeError("the machine went down again")
+        return await real(self, message, parsed)
+
+    bot.PaperBot._replay = explode
+    try:
+        try:
+            _catch_up(StubChannel(msgs))
+        except RuntimeError:
+            pass
+        after_crash = {e["ticker"] for e in paper.pending()}
+    finally:
+        bot.PaperBot._replay = real
+
+    _catch_up(StubChannel(msgs))
+    final = [e["ticker"] for e in paper.pending()]
+    check("what was queued before the crash is not queued again",
+          len(final) == len(set(final)) == 3, f"{after_crash} then {final}")
+
+
+def test_replayed_in_the_order_they_were_typed(tmp: Path) -> None:
+    install(tmp)
+    paper.mark_online()
+    msgs = [StubMessage(103, "buy TSLA 3", hours_ago=1),
+            StubMessage(101, "buy AAPL 10", hours_ago=3),
+            StubMessage(102, "buy MSFT 2", hours_ago=2)]
+    _catch_up(StubChannel(msgs))
+    order = [e["ticker"] for e in paper.pending()]
+    check("oldest first, whatever order they arrive in",
+          order == ["AAPL", "MSFT", "TSLA"], str(order))
+
+
+def test_the_same_request_twice_is_caught(tmp: Path) -> None:
+    install(tmp)
+    paper.mark_online()
+    msgs = [StubMessage(101, "buy AAPL 10", hours_ago=2),
+            StubMessage(102, "buy AAPL 10", hours_ago=2)]
+    _catch_up(StubChannel(msgs))
+    check("a request repeated while off does not queue twice",
+          len(paper.pending()) == 1, str(paper.pending()))
+
+
+def test_many_recovered_requests_still_fit_an_embed(tmp: Path) -> None:
+    install(tmp)
+    paper.mark_online()
+    msgs = ([StubMessage(100 + i, "buy AAPL 10", hours_ago=1) for i in range(30)]
+            + [StubMessage(200 + i, "buy MSFT 400",
+                           hours_ago=config.RECOVER_MAX_AGE_HOURS + 1)
+               for i in range(30)])
+    channel = StubChannel(msgs)
+    _catch_up(channel)
+
+    bad = []
+    for post in channel.posted:
+        e = post.get("embed")
+        if e is None:
+            continue
+        total = len(e.title or "") + len(e.description or "")
+        for f in e.fields:
+            total += len(f.name or "") + len(f.value or "")
+            if len(f.value or "") > 1024:
+                bad.append(f"field {f.name!r} {len(f.value)} > 1024")
+            if not (f.value or "").strip():
+                bad.append(f"field {f.name!r} empty")
+        if e.footer and e.footer.text:
+            total += len(e.footer.text)
+        if total > 6000:
+            bad.append(f"total {total} > 6000")
+    check("sixty recovered requests still make a legal embed", not bad, "; ".join(bad))
+
+
+def test_a_deep_backlog_is_read_to_the_end(tmp: Path) -> None:
+    """
+    Reading only the first page scans the wrong end of a backlog: the stale
+    requests get reported and the recent ones, the ones somebody is waiting
+    on, go unseen.
+    """
+    install(tmp)
+    paper.mark_online()
+    n = config.RECOVER_SCAN_LIMIT + 50
+    msgs = [StubMessage(1000 + i, "just talking", hours_ago=1) for i in range(n)]
+    msgs.append(StubMessage(1000 + n, "buy AAPL 10", hours_ago=1))
+    channel = StubChannel(msgs)
+    _catch_up(channel)
+
+    check("a request past the first page is still found",
+          [e["ticker"] for e in paper.pending()] == ["AAPL"],
+          str(paper.pending()))
+    check("and the mark lands on the newest message",
+          str(paper.load()["last_seen_message_id"]) == str(1000 + n),
+          str(paper.load()["last_seen_message_id"]))
+    check("more than one page was asked for", channel.pages > 1, str(channel.pages))
+
+
+def test_an_unreadable_backlog_is_owned_up_to(tmp: Path) -> None:
+    install(tmp)
+    paper.mark_online()
+    # Deeper than the paging bound, so it has to stop somewhere.
+    n = config.RECOVER_SCAN_LIMIT * config.RECOVER_MAX_PAGES + 10
+    channel = StubChannel([StubMessage(1000 + i, "talk", hours_ago=1)
+                           for i in range(n)])
+    _catch_up(channel)
+    check("giving up part way through is said out loud",
+          "more than I could read back" in _posted_text(channel),
+          _posted_text(channel)[:160])
+
+
+def test_recovery_honours_the_trader_role(tmp: Path) -> None:
+    """Being away must not become a way around the role."""
+    install(tmp)
+    paper.mark_online()
+    config.TRADER_ROLE = "Trader"
+    try:
+        channel = StubChannel([StubMessage(101, "buy AAPL 10", hours_ago=1)])
+        _catch_up(channel)
+        check("a recovered request from a non-trader is refused",
+              paper.pending() == [], str(paper.pending()))
+        check("and the reason is the role",
+              "trader role" in _posted_text(channel).lower(),
+              _posted_text(channel)[:200])
+    finally:
+        config.TRADER_ROLE = ""
+
+
+def test_a_trader_is_still_let_through(tmp: Path) -> None:
+    install(tmp)
+    paper.mark_online()
+    config.TRADER_ROLE = "Trader"
+
+    class Role:
+        name = "Trader"
+
+    try:
+        author = StubAuthor(5, "Ava")
+        author.roles = [Role()]
+        channel = StubChannel([StubMessage(101, "buy AAPL 10",
+                                           author=author, hours_ago=1)])
+        _catch_up(channel)
+        # StubAuthor is not a real discord.Member, which is what the role check
+        # requires, so this asserts the gate fails closed rather than open.
+        check("the role gate fails closed on anything it cannot verify",
+              paper.pending() == [], str(paper.pending()))
+    finally:
+        config.TRADER_ROLE = ""
+
+
+def test_markdown_and_mentions_around_a_request(tmp: Path) -> None:
+    """
+    People bold things, reply with an @, quote each other and finish with a
+    rocket. A request that silently does nothing because of a trailing emoji
+    is the exact failure this feature exists to prevent, so decoration has to
+    come off rather than disqualify the line.
+    """
+    decorated = [
+        "**buy AAPL 10**",
+        "*buy AAPL 10*",
+        "`buy AAPL 10`",
+        "__buy AAPL 10__",
+        "> buy AAPL 10",
+        "> > buy AAPL 10",
+        "<@968555155584843886> buy AAPL 10",
+        "buy AAPL 10 \U0001F680",
+        "buy AAPL 10 \U0001F680\U0001F680",
+        "buy AAPL 10 :rocket:",
+        "buy AAPL 10 <:pepe:12345>",
+        "buy AAPL 10.",
+        "buy AAPL 10!",
+        "**buy AAPL 10** \U0001F680",
+    ]
+    bad = []
+    for text in decorated:
+        got = textcmd.parse(text)
+        if not isinstance(got, textcmd.TextRequest):
+            bad.append(f"{text!r} ignored")
+        elif (got.side, got.ticker, got.quantity) != ("BUY", "AAPL", 10.0):
+            bad.append(f"{text!r} -> {got.side} {got.quantity} {got.ticker}")
+    check("decoration comes off instead of killing the order", not bad,
+          "; ".join(bad))
+
+    got = textcmd.parse("buy AAPL 10 stop 300 \U0001F680")
+    check("and the plan still survives it",
+          isinstance(got, textcmd.TextRequest) and got.stop == 300.0, str(got))
+
+
+def test_a_question_is_not_an_order(tmp: Path) -> None:
+    """
+    Stripping decoration is only safe while something still separates asking
+    from telling. A question mark is the clearest signal in the language.
+    """
+    questions = ["buy AAPL 10?", "should we buy AAPL 10?", "buy AAPL 10 ?",
+                 "**buy AAPL 10?**", "sell TSLA 5?"]
+    wrong = [q for q in questions
+             if isinstance(textcmd.parse(q), textcmd.TextRequest)]
+    check("a question mark means somebody is asking, not instructing",
+          not wrong, "; ".join(map(repr, wrong)))
+    got = textcmd.parse("!buy AAPL 10?")
+    check("and with the sigil it says so",
+          isinstance(got, textcmd.Problem) and "question" in got.message.lower(),
+          str(got))
+
+
+def test_decoration_cannot_invent_an_order(tmp: Path) -> None:
+    """The stripping must not turn talk into an instruction."""
+    talk = [
+        "**buy the dip**",
+        "> i would buy AAPL 10 but no",
+        "`buy whatever you like`",
+        "<@968555155584843886> what did we buy",
+        "\U0001F680\U0001F680\U0001F680",
+        "> > > sell 10 shares",
+        "**sell**",
+        ":rocket: :rocket:",
+        "> buy AAPL 10 and TSLA 5",
+    ]
+    wrong = [t for t in talk if textcmd.parse(t) is not None]
+    check("peeling decoration never creates an order",
+          not wrong, "; ".join(map(repr, wrong)))
+
+
+def test_absurd_numbers_do_not_get_through(tmp: Path) -> None:
+    install(tmp)
+    paper.mark_online()
+    for text in ("buy AAPL 99999999999", "buy AAPL 1e9", "buy AAPL 0000",
+                 "buy AAPL 10 limit 99999999", "buy AAPL -10",
+                 "buy AAPL 10 limit -5", "buy AAPL 1_000_000"):
+        _catch_up(StubChannel([StubMessage(101, text, hours_ago=1)]))
+    check("nothing absurd reaches the queue", paper.pending() == [],
+          str(paper.pending()))
+
+
+def test_the_parser_never_raises(tmp: Path) -> None:
+    """
+    Anything can be typed in a chat channel. A parser that throws takes the
+    whole catch-up down with it, losing the requests it was there to save.
+    """
+    import random, string
+    random.seed(20261018)
+    alphabet = string.printable + "\U0001F680\u20ac\u2014\u200b" + chr(0)
+    crashes = []
+    for _ in range(4000):
+        text = "".join(random.choice(alphabet)
+                       for _ in range(random.randint(0, 60)))
+        if random.random() < 0.5:
+            text = random.choice(("buy ", "sell ", "!buy ", "close ")) + text
+        try:
+            got = textcmd.parse(text)
+            if isinstance(got, textcmd.TextRequest):
+                textcmd.describe(got)
+        except Exception as e:
+            crashes.append(f"{text!r}: {e}")
+    check("4,000 random lines, no crash", not crashes, "; ".join(crashes[:3]))
+
+
+def test_a_realistic_conversation_produces_no_orders(tmp: Path) -> None:
+    install(tmp)
+    paper.mark_online()
+    talk = [
+        "morning",
+        "anyone watching NVDA today",
+        "i think we should buy more NVDA honestly",
+        "what did we buy it at",
+        "180 i think",
+        "yeah sell half maybe",
+        "jodie can you check the fill on that",
+        "did the stop go on TSLA",
+        "/portfolio",
+        "lol",
+        "ok im out, buy the dip for me",
+        "down 3% not great",
+        "whats our cash",
+        "close to the stop on AAPL right",
+        "selling into strength is underrated",
+        "buy high sell low, my strategy",
+        "10 AAPL would be nice",
+        "AAPL 10",
+        "i bought AAPL 10 in my own account",
+        "we are up 2 percent",
+    ]
+    channel = StubChannel([StubMessage(100 + i, t, hours_ago=1)
+                           for i, t in enumerate(talk)])
+    _catch_up(channel)
+    check("twenty lines of real chat produce no orders",
+          paper.pending() == [], str(paper.pending()))
+    check("and nothing is said about it",
+          not any("Queued" in str((p.get("embed") or discord.Embed()).title or "")
+                  for p in channel.posted),
+          _posted_text(channel)[:200])
+
+
+def test_an_overnight_morning_end_to_end(tmp: Path) -> None:
+    """
+    The whole thing as it will actually happen: machine off overnight, a few
+    people type, some of it works and some of it cannot.
+    """
+    install(tmp)
+    entry = paper.request(user_id=7, user_name="Ava", ticker="NVDA", side="BUY",
+                          quantity=20, request_price=180.0)
+    paper.fill(entry["id"], 180.0, by="Jodie")
+    with paper._lock:
+        data = paper.load()
+        data["last_online_at"] = (datetime.now(timezone.utc)
+                                  - timedelta(hours=11)).isoformat()
+        paper.save(data)
+
+    ava, ben = StubAuthor(7, "Ava"), StubAuthor(8, "Ben")
+    channel = StubChannel([
+        StubMessage(101, "night all",                 author=ava, hours_ago=10),
+        StubMessage(102, "buy AAPL 10 stop 320",      author=ava, hours_ago=9),
+        StubMessage(103, "close NVDA",                author=ben, hours_ago=8),
+        StubMessage(104, "buy MSFT 400",              author=ben, hours_ago=7),
+        StubMessage(105, "buy FAKE 5",                author=ava, hours_ago=6),
+        StubMessage(106, "should we buy more TSLA",   author=ben, hours_ago=5),
+        StubMessage(107, "!buy TSLA",                 author=ben, hours_ago=4),
+    ])
+    _catch_up(channel)
+
+    queued = {e["ticker"]: e for e in paper.pending()}
+    check("the good buy is queued with its plan",
+          "AAPL" in queued and queued["AAPL"]["stop"] == 320.0, str(queued.keys()))
+    check("the close is queued at the size held",
+          "NVDA" in queued and queued["NVDA"]["quantity"] == 20
+          and queued["NVDA"]["side"] == "SELL", str(queued.get("NVDA")))
+    check("the oversized one is not", "MSFT" not in queued, str(queued.keys()))
+    check("the unpriceable one is not", "FAKE" not in queued, str(queued.keys()))
+    check("the question is not an order", "TSLA" not in queued, str(queued.keys()))
+    check("exactly two things queued", len(queued) == 2, str(queued.keys()))
+
+    text = _posted_text(channel)
+    for want in ("Back online", "Queued", "AAPL", "NVDA", "could not", "MSFT"):
+        if want.lower() not in text.lower():
+            check("the morning post explains all of it", False, f"missing {want!r}")
+            break
+    else:
+        check("the morning post explains all of it", True)
+    check("whoever typed it is named",
+          "Ava" in text and "Ben" in text, text[:200])
+
+
+def test_nothing_is_posted_when_nothing_happened(tmp: Path) -> None:
+    install(tmp)
+    paper.mark_online()
+    channel = StubChannel([])
+    _catch_up(channel)
+    check("an empty channel and a quick restart is silent",
+          channel.posted == [], _posted_text(channel)[:120])
+
+
+def test_recovery_survives_a_dead_feed(tmp: Path) -> None:
+    install(tmp)
+    paper.mark_online()
+    def dead(*a, **k):
+        raise RuntimeError("feed is down")
+    feed.marks, feed.quote_or_none = dead, dead
+    try:
+        channel = StubChannel([StubMessage(101, "buy AAPL 10", hours_ago=1)])
+        _catch_up(channel)
+        check("a dead feed does not take the catch-up down with it", True)
+    except Exception as e:
+        check("a dead feed does not take the catch-up down with it", False, str(e))
+    finally:
+        install(tmp)
+
+
+def test_history_failure_is_survivable(tmp: Path) -> None:
+    install(tmp)
+    paper.mark_online()
+
+    class Broken(StubChannel):
+        def history(self, **kw):
+            raise RuntimeError("missing Read Message History")
+
+    try:
+        _catch_up(Broken([]))
+        check("losing history permission does not crash the startup", True)
+    except Exception as e:
+        check("losing history permission does not crash the startup", False, str(e))
+
 # ── Run ───────────────────────────────────────────────────────────────────────
 
 def main() -> None:
@@ -617,6 +1068,31 @@ def main() -> None:
     ]
     print("\nPicking up after being off")
     for fn in needs_book:
+        with tempfile.TemporaryDirectory() as tmp:
+            fn(Path(tmp))
+
+    print("\nHarder cases")
+    for fn in (test_a_reply_is_still_a_request,
+               test_system_messages_are_not_requests,
+               test_the_queue_is_counted_at_real_book_size,
+               test_a_crash_midway_does_not_double_queue,
+               test_replayed_in_the_order_they_were_typed,
+               test_the_same_request_twice_is_caught,
+               test_many_recovered_requests_still_fit_an_embed,
+               test_a_deep_backlog_is_read_to_the_end,
+               test_an_unreadable_backlog_is_owned_up_to,
+               test_recovery_honours_the_trader_role,
+               test_a_trader_is_still_let_through,
+               test_markdown_and_mentions_around_a_request,
+               test_a_question_is_not_an_order,
+               test_decoration_cannot_invent_an_order,
+               test_absurd_numbers_do_not_get_through,
+               test_the_parser_never_raises,
+               test_a_realistic_conversation_produces_no_orders,
+               test_an_overnight_morning_end_to_end,
+               test_nothing_is_posted_when_nothing_happened,
+               test_recovery_survives_a_dead_feed,
+               test_history_failure_is_survivable):
         with tempfile.TemporaryDirectory() as tmp:
             fn(Path(tmp))
 

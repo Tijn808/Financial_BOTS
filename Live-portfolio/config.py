@@ -271,3 +271,10 @@ OFFLINE_NOTICE_AFTER_MINUTES = 60
 # looks on startup, so a fortnight away does not mean paging through
 # everything that was said since.
 RECOVER_SCAN_LIMIT = 400
+
+# Pages of that size the catch-up will read before giving up. Reading only the
+# first page of a long backlog scans the wrong end of it — the stale requests
+# get reported while the recent ones go unseen — so it pages forward to the
+# present. One page is the ordinary case; this is a bound against a channel
+# that has run for months unattended, not an expected cost.
+RECOVER_MAX_PAGES = 10
