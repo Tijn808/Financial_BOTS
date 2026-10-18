@@ -185,6 +185,31 @@ def main() -> int:
         bad(f"no {config.BENCHMARK_TICKER} quote — the benchmark will be blank "
             "and the fill typo guard cannot run")
 
+    print("\nsurviving a restart")
+    # Probed rather than assumed: whether the application has the Message
+    # Content intent cannot be read from the API directly, but a human message
+    # coming back with its text intact proves it.
+    try:
+        recent = requests.get(f"{API}/channels/{channel['id']}/messages?limit=50",
+                              headers=H, timeout=10).json()
+    except Exception:
+        recent = []
+    theirs = [m for m in recent if isinstance(m, dict)
+              and not m.get("author", {}).get("bot") and m.get("type") == 0]
+    if not config.TEXT_REQUESTS:
+        note("TEXT_REQUESTS is off — nothing typed while the bot is away is "
+             "recoverable, by design")
+    elif not theirs:
+        note("nobody has posted a plain message yet, so whether message text "
+             "is readable cannot be checked — it settles itself on first use")
+    elif any(m.get("content") for m in theirs):
+        ok("message text is readable, so requests typed as messages survive "
+           "a restart (slash commands never can)")
+    else:
+        bad("message text is withheld — switch on the Message Content intent "
+            "at https://discord.com/developers/applications under Bot, or "
+            "requests typed while the bot is off are lost")
+
     print("\nsettings")
     note(f"trading: {'anyone in the channel' if not config.TRADER_ROLE else config.TRADER_ROLE + ' role'}")
     note(f"filling: FILLER_USER_ID"

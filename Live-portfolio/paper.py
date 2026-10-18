@@ -81,6 +81,18 @@ _EMPTY: dict = {
     "last_wrap_date":   "",
     "last_standings":   "",
     "big_moves":        {},     # "TICKER:date" -> already said
+
+    # How the bot picks up after being off: the last message it has already
+    # considered, and when it was last known to be running. Downtime is the
+    # gap between that and now.
+    "last_seen_message_id": None,
+    "last_online_at":       "",
+
+    # Whether Discord actually hands over message text. Asking the gateway for
+    # a privileged intent that was never granted is a hard refusal at connect,
+    # so this cannot be guessed at startup — it is probed once connected and
+    # remembered, and the next start is the one that can rely on it.
+    "message_content_ok":   None,
 }
 
 
@@ -1185,6 +1197,60 @@ def snapshot(marks: dict[str, float] | None = None,
             data["snapshots"] = [s for s in data["snapshots"] if s["date"] >= cutoff]
             save(data)
     return taken
+
+
+def content_intent_ok() -> bool:
+    """Did the last run find that message text comes through? Unknown is no."""
+    return bool(load().get("message_content_ok"))
+
+
+def set_content_intent(ok: bool) -> None:
+    with _lock:
+        data = load()
+        if data.get("message_content_ok") != ok:
+            data["message_content_ok"] = ok
+            save(data)
+
+
+def mark_online(message_id: int | str | None = None) -> None:
+    """
+    Note that the bot is running, and how far it has read.
+
+    Called on a heartbeat rather than only at startup, so the record of when
+    it was last alive is accurate to the minute. That is what makes the length
+    of an absence knowable: nothing else in the file would show it.
+    """
+    with _lock:
+        data = load()
+        data["last_online_at"] = _now()
+        if message_id is not None:
+            # Snowflakes only ever increase, so never walk the mark backwards:
+            # a message handled out of order must not re-expose older ones.
+            current = int(data.get("last_seen_message_id") or 0)
+            if int(message_id) > current:
+                data["last_seen_message_id"] = str(message_id)
+        save(data)
+
+
+def absence() -> tuple[str, float]:
+    """
+    (when it was last running, hours since). ("", 0.0) the first time ever.
+
+    First run is deliberately not an absence. There is no history to recover
+    and announcing a downtime that never happened is worse than saying nothing.
+    """
+    data = load()
+    last = data.get("last_online_at") or ""
+    if not last:
+        return "", 0.0
+    try:
+        then = datetime.fromisoformat(last)
+    except ValueError:
+        return "", 0.0
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=timezone.utc)
+    gap = (datetime.now(timezone.utc) - then).total_seconds() / 3600
+    return last, max(0.0, gap)
 
 
 def housekeeping_due(today: str | None = None) -> bool:

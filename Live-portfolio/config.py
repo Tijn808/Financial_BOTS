@@ -242,3 +242,32 @@ TRADER_ROLE = ""
 
 # Seconds a confirmation dialog stays clickable before it expires unused.
 CONFIRM_TIMEOUT = 30
+
+# ── Surviving downtime ────────────────────────────────────────────────────────
+# The bot runs on a desk, not in a datacentre, so it will be off sometimes.
+# Discord keeps no record of a slash command nobody answered, which means a
+# /buy typed while the machine was asleep is gone and no API can get it back.
+# Ordinary messages are kept forever, so the same requests are accepted as
+# text and replayed on startup. textcmd.py has the syntax.
+#
+# This needs the Message Content intent enabled for the application, in the
+# Developer Portal under Bot. Without it Discord hands over the fact that a
+# message exists but not what it said, and the bot falls back to posting a
+# notice that it was away. Nothing breaks either way.
+TEXT_REQUESTS = True
+
+# How old a recovered request may be and still go on the queue. A request is
+# an idea about a price, and the idea goes stale: past this it is listed for
+# the person to send again rather than put in front of the filler, who would
+# otherwise be asked to place yesterday's trade at today's price.
+RECOVER_MAX_AGE_HOURS = 12
+
+# Don't mention an absence shorter than this. A restart after a deploy or a
+# ten-minute reboot is not news, and saying so every time trains people to
+# ignore the one that matters.
+OFFLINE_NOTICE_AFTER_MINUTES = 60
+
+# Most messages the bot reads back are conversation. This caps how far it
+# looks on startup, so a fortnight away does not mean paging through
+# everything that was said since.
+RECOVER_SCAN_LIMIT = 400

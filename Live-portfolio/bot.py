@@ -39,6 +39,7 @@ import feed
 import lessons
 import paper
 import risk
+import textcmd
 
 load_dotenv()
 TOKEN = os.environ.get("DISCORD_BOT_TOKEN")
@@ -76,13 +77,22 @@ def _check_channel(interaction: discord.Interaction) -> bool:
     return interaction.channel_id == ALLOWED_CHANNEL_ID
 
 
-def _has_role(interaction: discord.Interaction, role: str) -> bool:
+def _has_role_name(user, role: str) -> bool:
+    """
+    Blank role means anyone, matching TRADER_ROLE's documented meaning.
+
+    Note this is the opposite of how filling is gated: /fill fails closed on a
+    blank role, because it moves a shared book. Reading and requesting do not.
+    """
     if not role:
         return True
-    member = interaction.user
-    if not isinstance(member, discord.Member):
+    if not isinstance(user, discord.Member):
         return False
-    return any(r.name == role for r in member.roles)
+    return any(r.name == role for r in user.roles)
+
+
+def _has_role(interaction: discord.Interaction, role: str) -> bool:
+    return _has_role_name(interaction.user, role)
 
 
 def _is_trader(interaction: discord.Interaction) -> bool:
@@ -621,9 +631,17 @@ class ConfirmAction(ExpiringView):
         self.stop()
 
 
-async def _propose(interaction: discord.Interaction, ticker: str, side: str,
-                   quantity: float, limit: float | None, target: float | None,
-                   stop: float | None, note: str) -> None:
+async def _assess(user_id: int, ticker: str, side: str, quantity: float,
+                  limit: float | None, target: float | None,
+                  stop: float | None) -> tuple[object, "discord.Embed", dict]:
+    """
+    Price it, check it against the book, and say what it would be.
+
+    Returns (decision, embed, request_kwargs). A refused decision gets a
+    refusal embed and empty kwargs. Pulled out of _propose because the same
+    assessment has to happen for a request typed as a message, where there is
+    no interaction to answer through.
+    """
     ticker = ticker.upper().strip().lstrip("$")
 
     account  = await asyncio.to_thread(paper.Book)
@@ -632,7 +650,7 @@ async def _propose(interaction: discord.Interaction, ticker: str, side: str,
 
     decision = risk.check_request(
         account,
-        user_id      = interaction.user.id,
+        user_id      = user_id,
         ticker       = ticker,
         side         = side,
         quantity     = quantity,
@@ -643,15 +661,11 @@ async def _propose(interaction: discord.Interaction, ticker: str, side: str,
         marks        = marks,
     )
     if not decision.ok:
-        await interaction.followup.send(
-            embed=discord.Embed(
-                title       = f"Refused — {side} {quantity:,.0f} ${ticker}",
-                description = decision.reason,
-                color       = COLORS["refused"],
-            ),
-            ephemeral=True,
-        )
-        return
+        return decision, discord.Embed(
+            title       = f"Refused — {side} {quantity:,.0f} ${ticker}",
+            description = decision.reason,
+            color       = COLORS["refused"],
+        ), {}
 
     basis = limit or market
     embed = discord.Embed(
@@ -680,10 +694,23 @@ async def _propose(interaction: discord.Interaction, ticker: str, side: str,
         text="this goes on the queue; the fill price is whatever is actually got"
     )
 
+    return decision, embed, dict(
+        ticker=ticker, side=side, quantity=decision.quantity, limit=limit,
+        target=target, stop=stop, request_price=market,
+    )
+
+
+async def _propose(interaction: discord.Interaction, ticker: str, side: str,
+                   quantity: float, limit: float | None, target: float | None,
+                   stop: float | None, note: str) -> None:
+    decision, embed, kw = await _assess(
+        interaction.user.id, ticker, side, quantity, limit, target, stop)
+    if not decision.ok:
+        await interaction.followup.send(embed=embed, ephemeral=True)
+        return
     await _send_view(interaction, embed=embed, view=ConfirmRequest(
         user_id=interaction.user.id, user_name=interaction.user.display_name,
-        ticker=ticker, side=side, quantity=decision.quantity, limit=limit,
-        target=target, stop=stop, note=note, request_price=market,
+        note=note, **kw,
     ))
 
 
@@ -692,8 +719,15 @@ async def _propose(interaction: discord.Interaction, ticker: str, side: str,
 class PaperBot(discord.Client):
     def __init__(self) -> None:
         intents = discord.Intents.default()
+        # Only ever asked for once we have seen it work. Requesting a
+        # privileged intent that was not granted is refused at connect, which
+        # would take the bot down rather than degrade it, so the first run
+        # goes without and the probe in on_ready settles it for the next one.
+        if config.TEXT_REQUESTS and paper.content_intent_ok():
+            intents.message_content = True
         super().__init__(intents=intents)
         self.tree = app_commands.CommandTree(self)
+        self.reading_text = intents.message_content
 
     async def setup_hook(self) -> None:
         if GUILD_ID:
@@ -715,6 +749,9 @@ class PaperBot(discord.Client):
             await self.close()
             return
         await self.refresh_board()
+        if config.TEXT_REQUESTS:
+            await self._catch_up()
+        await asyncio.to_thread(paper.mark_online)
 
     async def _smoke(self) -> None:
         """Prove the Discord-facing parts work, then get out."""
@@ -779,6 +816,271 @@ class PaperBot(discord.Client):
         return self.get_channel(ALLOWED_CHANNEL_ID)
 
     # -- the board ---------------------------------------------------------
+
+    async def on_message(self, message: discord.Message) -> None:
+        """
+        A request typed as an ordinary message, while the bot is running.
+
+        Slash commands remain the better way in and nothing here replaces
+        them. This exists because text survives downtime, and a path only
+        used after a crash is a path nobody has tested. So it works all the
+        time, and the same confirmation is asked for before anything queues.
+        """
+        if not config.TEXT_REQUESTS or message.author.bot:
+            return
+        if ALLOWED_CHANNEL_ID and message.channel.id != ALLOWED_CHANNEL_ID:
+            return
+        if message.type is not discord.MessageType.default:
+            return
+
+        await asyncio.to_thread(paper.mark_online, message.id)
+
+        parsed = textcmd.parse(message.content)
+        if parsed is None:
+            return                      # conversation; say nothing
+        if isinstance(parsed, textcmd.Problem):
+            await message.reply(
+                f"{parsed.message} Try `buy AAPL 10 stop 180`, or use `/buy` "
+                "which checks as you type.", mention_author=False)
+            return
+
+        if not _has_role_name(message.author, config.TRADER_ROLE):
+            await message.reply("You need the trader role to request trades.",
+                                mention_author=False)
+            return
+
+        quantity = parsed.quantity
+        if parsed.closing:
+            held = await asyncio.to_thread(
+                lambda: paper.Book().position_size(parsed.ticker))
+            if not held:
+                await message.reply(f"Nothing held in ${parsed.ticker} to close.",
+                                    mention_author=False)
+                return
+            quantity = abs(held)
+
+        decision, embed, kw = await self._assess_for(
+            message.author.id, parsed, quantity)
+        if not decision.ok:
+            await message.reply(embed=embed, mention_author=False)
+            return
+
+        embed.set_footer(text="typed as a message, which is why it survives a "
+                              "restart · confirm below")
+        await message.reply(embed=embed, mention_author=False, view=ConfirmRequest(
+            user_id=message.author.id, user_name=message.author.display_name,
+            note=parsed.note, **kw,
+        ))
+
+    # -- picking up after being off ---------------------------------------
+
+    async def _catch_up(self) -> None:
+        """
+        Read back what was said while the bot was not running.
+
+        A slash command typed during downtime is gone: Discord keeps no record
+        of an interaction nobody answered, and no API will return it. Messages
+        it does keep, which is the whole reason requests are accepted as text.
+        So on startup the channel is read from wherever we left off, anything
+        that parses as a request is replayed, and everything else is ignored.
+
+        This also settles whether message text is readable at all, which can
+        only be found out by looking.
+        """
+        channel = self.channel()
+        if channel is None:
+            return
+
+        data    = await asyncio.to_thread(paper.load)
+        last_id = data.get("last_seen_message_id")
+        since, hours_away = await asyncio.to_thread(paper.absence)
+
+        try:
+            after    = discord.Object(id=int(last_id)) if last_id else None
+            messages = [m async for m in channel.history(
+                limit=config.RECOVER_SCAN_LIMIT, after=after, oldest_first=True)]
+        except Exception as e:
+            print(f"  [catch-up] could not read history: {e}", file=sys.stderr)
+            return
+
+        # Everything below needs the newest id recorded even if nothing in the
+        # batch was a request, or the same messages are re-read every restart.
+        newest = max((m.id for m in messages), default=None)
+
+        theirs = [m for m in messages
+                  if not m.author.bot and m.type is discord.MessageType.default]
+        readable = await self._settle_content(theirs)
+
+        if not readable:
+            if newest:
+                await asyncio.to_thread(paper.mark_online, newest)
+            await self._offline_notice(since, hours_away, blind=True)
+            return
+
+        queued, refused, stale = [], [], []
+        for message in theirs:
+            parsed = textcmd.parse(message.content)
+            if not isinstance(parsed, textcmd.TextRequest):
+                continue        # conversation, or a typo nobody is waiting on
+
+            age = (datetime.now(timezone.utc) - message.created_at).total_seconds() / 3600
+            if age > config.RECOVER_MAX_AGE_HOURS:
+                stale.append((message, parsed, age))
+                continue
+
+            line, ok = await self._replay(message, parsed)
+            (queued if ok else refused).append(line)
+            # Walked forward one at a time, so a crash halfway through cannot
+            # queue the same request twice on the next start.
+            await asyncio.to_thread(paper.mark_online, message.id)
+
+        if newest:
+            await asyncio.to_thread(paper.mark_online, newest)
+
+        if queued or refused or stale:
+            await self._catch_up_post(since, hours_away, queued, refused, stale)
+            await self.refresh_board()
+        else:
+            await self._offline_notice(since, hours_away)
+
+    async def _settle_content(self, theirs: list) -> bool:
+        """
+        Can we see what people type? Remembered, because it decides whether the
+        next start may ask the gateway for the privileged intent.
+
+        Content arriving over REST means the application has the intent
+        enabled, which is the part a person has to turn on. Having it enabled
+        is not the same as having asked for it on this connection, so the
+        first start after it is switched on reads history fine but hears
+        nothing live. Rather than leave it half-working until somebody
+        notices, that start hands over to a fresh one.
+        """
+        if not theirs:
+            return self.reading_text      # nothing to learn from; trust the flag
+
+        readable = any(m.content for m in theirs)
+        await asyncio.to_thread(paper.set_content_intent, readable)
+
+        if readable and not self.reading_text:
+            print("Message text is readable now; restarting to listen live.")
+            await self._post(discord.Embed(
+                title       = "Reading messages now",
+                description = "Text requests are on. Restarting once so they "
+                              "are picked up as they are typed.",
+                color       = COLORS["info"],
+            ))
+            self.loop.create_task(self.close())
+            return False
+        return readable
+
+    async def _replay(self, message, parsed) -> tuple[str, bool]:
+        """
+        Put one recovered request on the queue, or say why not.
+
+        Checked against the book as it is now, not as it was when typed. The
+        cash and the exposure have moved since, and approving against a book
+        that no longer exists is how the queue ends up promising more than the
+        account holds.
+        """
+        quantity = parsed.quantity
+        if parsed.closing:
+            held = await asyncio.to_thread(
+                lambda: paper.Book().position_size(parsed.ticker))
+            if not held:
+                return f"`{textcmd.describe(parsed)}` — nothing held to close", False
+            quantity = abs(held)
+
+        try:
+            decision, _, kw = await self._assess_for(message.author.id, parsed, quantity)
+        except Exception as e:
+            return f"`{textcmd.describe(parsed)}` — could not price it: {e}", False
+
+        if not decision.ok:
+            return f"`{textcmd.describe(parsed)}` — {decision.reason}", False
+
+        note = parsed.note
+        stamp = message.created_at.astimezone(_ET).strftime("%a %H:%M")
+        note = f"{note} (typed {stamp}, queued on restart)".strip()
+
+        try:
+            entry = await asyncio.to_thread(
+                paper.request, user_id=message.author.id,
+                user_name=message.author.display_name, note=note, **kw)
+        except paper.TradeError as e:
+            return f"`{textcmd.describe(parsed)}` — {e}", False
+
+        return (f"**#{entry['id']}** {entry['side'].lower()} "
+                f"{entry['quantity']:,.0f} ${entry['ticker']} · "
+                f"{message.author.display_name} · typed {stamp}"), True
+
+    async def _assess_for(self, user_id: int, parsed, quantity: float):
+        return await _assess(user_id, parsed.ticker, parsed.side, quantity,
+                             parsed.limit, parsed.target, parsed.stop)
+
+    async def _offline_notice(self, since: str, hours: float, *,
+                              blind: bool = False) -> None:
+        """
+        Say that it was away, when the absence was long enough to matter.
+
+        Short gaps are not news. Saying so after every restart is how people
+        learn to skip the message that actually means something was missed.
+        """
+        if hours * 60 < config.OFFLINE_NOTICE_AFTER_MINUTES:
+            return
+
+        back = (f"It was off for about **{hours:.0f} hours**" if hours >= 1.5
+                else "It was off for a while")
+        body = [f"{back}, since {_age(since)} ago."]
+        if blind:
+            body.append(
+                "Anything typed in that time did not register, slash commands "
+                "included. Please send it again.\n\nRequests typed as plain "
+                "messages could survive this, but that needs the Message "
+                "Content intent switched on for the bot.")
+        else:
+            body.append(
+                "**Slash commands typed while it was away are gone.** Discord "
+                "keeps no record of them, so if you ran one and got no answer, "
+                "send it again.\n\nNothing typed as a plain message is lost: "
+                f"`buy AAPL 10` and the like are read back on startup. Nothing "
+                "needed replaying this time.")
+
+        await self._post(discord.Embed(
+            title       = "Back online",
+            description = "\n\n".join(body),
+            color       = COLORS["info"],
+        ))
+
+    async def _catch_up_post(self, since: str, hours: float, queued: list[str],
+                             refused: list[str], stale: list) -> None:
+        embed = discord.Embed(
+            title       = "Back online — picking up what was missed",
+            description = (f"Away about **{hours:.0f} hours**, since "
+                           f"{_age(since)} ago. Slash commands typed in that "
+                           "time are gone and need sending again. Requests "
+                           "typed as messages are below."),
+            color       = COLORS["queue"] if queued else COLORS["info"],
+        )
+        if queued:
+            embed.add_field(name=f"Queued ({len(queued)})",
+                            value=_join_capped(queued, 1000), inline=False)
+        if refused:
+            embed.add_field(name=f"Could not be queued ({len(refused)})",
+                            value=_join_capped(refused, 1000), inline=False)
+        if stale:
+            lines = [f"`{textcmd.describe(r)}` · {m.author.display_name} · "
+                     f"{h:.0f}h old" for m, r, h in stale]
+            embed.add_field(
+                name  = f"Too old to queue ({len(stale)})",
+                value = _join_capped(lines, 900) +
+                        f"\n\nOlder than {config.RECOVER_MAX_AGE_HOURS}h, so "
+                        "not put in front of the filler at today's price. "
+                        "Send them again if you still want them.",
+                inline=False)
+        if queued:
+            embed.set_footer(text="these went on the queue unconfirmed, "
+                                  "because nobody was here to click · /cancel pulls one")
+        await self._post(embed)
 
     async def refresh_board(self) -> None:
         """
@@ -1057,6 +1359,10 @@ class PaperBot(discord.Client):
                 d = paper.load(); d["last_standings"] = week; paper.save(d)
 
     async def _tick_once(self) -> None:
+        # Stamped every pass, not just at startup, so the length of an
+        # absence is known to the minute rather than to the last restart.
+        await asyncio.to_thread(paper.mark_online)
+
         items = await asyncio.to_thread(paper.pending)
         await self.refresh_board()
 
@@ -2728,6 +3034,17 @@ async def slash_status(interaction: discord.Interaction):
     )
     embed.add_field(name="Marks", value=feed.describe(), inline=False)
     embed.add_field(
+        name  = "Surviving a restart",
+        value = ("Requests typed as messages (`buy AAPL 10`) are read back if "
+                 "the bot is off and get queued on startup. **Slash commands "
+                 "are not** — Discord keeps no record of one nobody answered."
+                 if config.TEXT_REQUESTS and client.reading_text else
+                 "Off. Nothing typed while the bot is away can be recovered, "
+                 "because it cannot read message text: the Message Content "
+                 "intent is not enabled for it."),
+        inline=False,
+    )
+    embed.add_field(
         name  = f"{config.BENCHMARK_TICKER} probe",
         value = (f"{_usd(probe.price)} via {probe.source}" if probe
                  else "unavailable — the benchmark column will be blank"),
@@ -2850,4 +3167,18 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, _sigterm_handler)
     if SMOKE:
         print("Smoke test — connecting, syncing, posting the board once, exiting.\n")
-    client.run(TOKEN)
+    try:
+        client.run(TOKEN)
+    except discord.errors.PrivilegedIntentsRequired:
+        # The Message Content intent was on last time we looked and has since
+        # been switched off. Forget it and exit; the next start comes up
+        # without it and works, minus live text requests. Refusing to run at
+        # all over an optional feature would be the wrong trade.
+        paper.set_content_intent(False)
+        raise SystemExit(
+            "Discord refused the Message Content intent, so it is no longer "
+            "enabled for this application.\n"
+            "Cleared the flag — starting again will work without it, and text "
+            "requests will be off until it is switched back on in the "
+            "Developer Portal under Bot."
+        )
