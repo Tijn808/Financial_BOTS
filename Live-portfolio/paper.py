@@ -635,6 +635,9 @@ def request(
     trail_pct: float | None = None,
     protects: int | None = None,
     currency: str = "",
+    horizon: str = "",
+    full_size: float | None = None,
+    clips: int | None = None,
 ) -> dict:
     """
     Put a trade on the queue. Nothing happens to the book yet.
@@ -696,6 +699,15 @@ def request(
             # pence price read as pounds is wrong by a hundred.
             "currency":        currency or "",
             "native_price":    None,
+            # How long this was meant to last. Part of the plan, like the
+            # target and the stop, and checked the same way afterwards.
+            "horizon":         horizon if horizon in config.HORIZONS else "",
+            # Scaling in. full_size is how big this is meant to get, in
+            # shares; clips is how many buys it is meant to take. Stated once
+            # and carried forward, so the second and third tranche know what
+            # they are part of.
+            "full_size":       float(full_size) if full_size else None,
+            "clips":           int(clips) if clips else None,
             "benchmark_price": None,
             "fill_price":      None,
             "filled_at":       None,
@@ -1731,6 +1743,77 @@ def closed_stats(user_id: int | None = None) -> dict:
     }
 
 
+def build_plan(user_id: int | str, ticker: str,
+               data: dict | None = None) -> dict | None:
+    """
+    How far through building a position somebody is.
+
+    The book is shared, but an intention is not: if two people buy the same
+    name they are not working on each other's position. So progress is counted
+    against that person's own filled trades in that ticker, from the point the
+    plan was last stated.
+
+    Returns None when nobody has said how big it is meant to get, which is the
+    ordinary case and not something to nag about.
+    """
+    data   = data if data is not None else load()
+    ticker = ticker.upper().strip().lstrip("$")
+    mine   = [e for e in data["entries"]
+              if e.get("kind", "TRADE") == "TRADE"
+              and e["ticker"] == ticker
+              and str(e["user_id"]) == str(user_id)
+              and e.get("order_type") not in PROTECTIVE]
+
+    stated = [e for e in mine if e.get("full_size")]
+    if not stated:
+        return None
+    plan = stated[-1]
+
+    # Everything of theirs filled from the plan onwards, that plan's own
+    # trade included: a plan restated mid-build starts the count again, which
+    # is what somebody means when they resize.
+    since = [e for e in mine
+             if e["id"] >= plan["id"] and e.get("status") == FILLED]
+    built = sum(float(e["quantity"]) * (1 if e["side"] == plan["side"] else -1)
+                for e in since)
+
+    full    = float(plan["full_size"])
+    planned = int(plan.get("clips") or 1)
+    return {
+        "full": full,
+        "built": built,
+        "left": max(0.0, full - built),
+        "clips_planned": planned,
+        "clips_used": len(since),
+        "side": plan["side"],
+        "complete": built >= full - 1e-9,
+        "overbuilt": built > full + 1e-9,
+        "stated_at": plan["id"],
+    }
+
+
+def horizon_verdict(horizon: str, held_days: float | None) -> str:
+    """
+    Whether a trade lasted as long as it was meant to.
+
+    Only overrunning is called out. Closing early is a judgment somebody made
+    with information they did not have at the start, and treating it as a
+    failure would push people to sit in trades they want out of — the opposite
+    of the habit this is for.
+    """
+    if not horizon or horizon not in config.HORIZONS or held_days is None:
+        return ""
+    _, limit, _ = config.HORIZONS[horizon]
+    if limit is None:
+        return "as planned"
+    return "as planned" if held_days <= limit else "held longer than planned"
+
+
+def horizon_label(horizon: str) -> str:
+    row = config.HORIZONS.get(horizon or "")
+    return row[0] if row else ""
+
+
 def plan_adherence(user_id: int | None = None,
                    marks: dict[str, float] | None = None) -> list[dict]:
     """
@@ -1764,7 +1847,8 @@ def plan_adherence(user_id: int | None = None,
         closers = [e for e in entries
                    if account.closing_by_trade.get(e["id"], 0.0) > 0]
         for entry in entries:
-            if not (entry.get("target") or entry.get("stop")):
+            if not (entry.get("target") or entry.get("stop")
+                    or entry.get("horizon")):
                 continue
 
             # The first trade that closed anything in this name after it.
@@ -1797,6 +1881,15 @@ def plan_adherence(user_id: int | None = None,
                         else (entered - exit_at)
                     r = gain / risk
 
+            # How long it actually ran, against how long it was meant to.
+            held = None
+            if closer is not None:
+                held = max(0.0, (_ts(closer["filled_at"])
+                                 - _ts(entry["filled_at"])).total_seconds() / 86_400)
+            elif still_open:
+                held = max(0.0, (datetime.now(timezone.utc)
+                                 - _ts(entry["filled_at"])).total_seconds() / 86_400)
+
             out.append({
                 "id": entry["id"], "ticker": ticker, "side": entry["side"],
                 "entry": entered,
@@ -1804,6 +1897,9 @@ def plan_adherence(user_id: int | None = None,
                 "exit": exit_at, "exit_id": closer["id"] if closer else None,
                 "current": marks.get(ticker), "open": still_open,
                 "verdict": verdict, "r_multiple": r, "note": entry.get("note", ""),
+                "horizon": entry.get("horizon", ""),
+                "held_days": held,
+                "horizon_verdict": horizon_verdict(entry.get("horizon", ""), held),
             })
     return sorted(out, key=lambda r: r["id"])
 

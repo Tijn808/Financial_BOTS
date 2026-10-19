@@ -653,6 +653,182 @@ def test_lifecycle(tmp: Path) -> None:
     check("/remove with an id drops that one", "Removed entry" in i.text(), i.text())
 
 
+def test_horizon_is_part_of_the_plan(tmp: Path) -> None:
+    """
+    A target and a stop say where you get out. A horizon says when, and "when"
+    is where plans quietly fail: the day trade still open three weeks later
+    because it went the wrong way.
+    """
+    print("\nhow long a trade was meant to last")
+    install(tmp)
+
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10,
+            stop=320.0, horizon="day")
+    check("the horizon is shown back before confirming",
+          "Day trade" in i.text(), i.text()[:200])
+    press(i, "Request it")
+    queued = paper.pending()[0]
+    check("and recorded on the request", queued.get("horizon") == "day",
+          str(queued.get("horizon")))
+
+    check("something invented is not recorded",
+          paper.request(user_id=1, user_name="Ava", ticker="MSFT", side="BUY",
+                        quantity=1, request_price=530.0,
+                        horizon="whenever")["horizon"] == "")
+
+
+def test_overrunning_a_horizon_is_noticed(tmp: Path) -> None:
+    install(tmp)
+    # Four day trades, two of which ran for a fortnight.
+    for n, (ticker, days) in enumerate(
+            [("AAPL", 0.2), ("MSFT", 0.3), ("TSLA", 14.0), ("NVDA", 20.0)]):
+        buy = paper.request(user_id=1, user_name="Ava", ticker=ticker, side="BUY",
+                            quantity=1, request_price=100.0, horizon="day",
+                            stop=90.0)
+        paper.fill(buy["id"], 100.0, by="Jodie")
+        sell = paper.request(user_id=1, user_name="Ava", ticker=ticker,
+                             side="SELL", quantity=1, request_price=100.0)
+        paper.fill(sell["id"], 100.0, by="Jodie")
+        with paper._lock:
+            data = paper.load()
+            for e in data["entries"]:
+                if e["id"] == buy["id"]:
+                    e["filled_at"] = (datetime.now(timezone.utc)
+                                      - timedelta(days=days + 1)).isoformat()
+                if e["id"] == sell["id"]:
+                    e["filled_at"] = (datetime.now(timezone.utc)
+                                      - timedelta(days=1)).isoformat()
+            paper.save(data)
+
+    plans = paper.plan_adherence(1)
+    over  = [p for p in plans if p["horizon_verdict"] == "held longer than planned"]
+    check("a day trade held a fortnight is flagged",
+          len(over) == 2, f"{[(p['ticker'], p['held_days']) for p in plans]}")
+
+    i = run("review", StubInteraction(1, "Ava"))
+    said = i.text()
+    check("the review says so plainly",
+          "Held as long as you meant to" in said, said[:300])
+    check("and names the ones that ran on",
+          "TSLA" in said and "NVDA" in said, said[:400])
+    check("and does not pretend it is about the stock",
+          "reclassified" in said, said[:600])
+
+
+def test_closing_early_is_not_a_failure(tmp: Path) -> None:
+    """
+    Calling it a failure would push people to sit in trades they want out of,
+    which is the opposite of the habit this is for.
+    """
+    install(tmp)
+    check("a position closed after a day is still as planned",
+          paper.horizon_verdict("position", 1.0) == "as planned")
+    check("a swing closed in an hour is still as planned",
+          paper.horizon_verdict("swing", 0.04) == "as planned")
+    check("a position has no upper bound at all",
+          paper.horizon_verdict("position", 900.0) == "as planned")
+
+
+def test_building_a_position_in_clips(tmp: Path) -> None:
+    print("\nbuilding a position in clips")
+    install(tmp)
+
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10,
+            full_size=30, clips=3)
+    said = i.text()
+    check("it says which clip this is", "clip 1 of 3" in said, said[:400])
+    check("and how far through the size it gets you",
+          "10 of 30" in said, said[:400])
+    check("and what is left to add", "20 still to add" in said, said[:400])
+    press(i, "Request it")
+    paper.fill(paper.pending()[0]["id"], 345.0, by="Jodie")
+
+    # The second tranche knows what it is part of without restating it.
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10)
+    said = i.text()
+    check("the next clip remembers the plan", "clip 2 of 3" in said, said[:400])
+    check("and counts what is already built", "20 of 30" in said, said[:400])
+
+    press(i, "Request it")
+    paper.fill(paper.pending()[0]["id"], 345.0, by="Jodie")
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10)
+    check("the last one says it finishes the job",
+          "completes it" in i.text(), i.text()[:400])
+
+
+def test_scaling_in_is_not_a_double_tap(tmp: Path) -> None:
+    """
+    Three clips of ten is three identical orders. The double-tap guard exists
+    for the accidental repeat, and must not block the deliberate one.
+    """
+    install(tmp)
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10,
+            full_size=30, clips=3)
+    press(i, "Request it")
+    paper.fill(paper.pending()[0]["id"], 345.0, by="Jodie")
+
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10)
+    check("the next clip is not refused as a repeat",
+          "double-tap" not in i.text(), i.text()[:200])
+
+    # Without a build plan the guard still does its job.
+    install(tmp)
+    i = run("buy", StubInteraction(2, "Ben"), ticker="MSFT", quantity=2)
+    press(i, "Request it")
+    i = run("buy", StubInteraction(2, "Ben"), ticker="MSFT", quantity=2)
+    check("an unplanned repeat is still caught",
+          "double-tap" in i.text(), i.text()[:200])
+
+    # And once the build is finished the exemption goes away with it.
+    install(tmp)
+    i = run("buy", StubInteraction(3, "Cat"), ticker="TSLA", quantity=10,
+            full_size=10, clips=1)
+    press(i, "Request it")
+    paper.fill(paper.pending()[0]["id"], 420.0, by="Jodie")
+    i = run("buy", StubInteraction(3, "Cat"), ticker="TSLA", quantity=10)
+    check("a finished build stops exempting repeats",
+          "double-tap" in i.text(), i.text()[:200])
+
+
+def test_the_plan_is_per_person_not_per_book(tmp: Path) -> None:
+    """The book is shared; an intention is not."""
+    install(tmp)
+    e = paper.request(user_id=1, user_name="Ava", ticker="AAPL", side="BUY",
+                      quantity=10, request_price=345.0, full_size=30, clips=3)
+    paper.fill(e["id"], 345.0, by="Jodie")
+    e = paper.request(user_id=2, user_name="Ben", ticker="AAPL", side="BUY",
+                      quantity=10, request_price=345.0)
+    paper.fill(e["id"], 345.0, by="Jodie")
+
+    mine = paper.build_plan(1, "AAPL")
+    check("somebody else buying the same name does not advance your plan",
+          mine["built"] == 10.0, str(mine))
+    check("and they have no plan of their own",
+          paper.build_plan(2, "AAPL") is None)
+
+
+def test_going_past_the_full_size_is_said(tmp: Path) -> None:
+    install(tmp)
+    e = paper.request(user_id=1, user_name="Ava", ticker="AAPL", side="BUY",
+                      quantity=10, request_price=345.0, full_size=15, clips=2)
+    paper.fill(e["id"], 345.0, by="Jodie")
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10)
+    check("overshooting the intended size is pointed out",
+          "past the full size" in i.text(), i.text()[:400])
+
+
+def test_an_unfinished_build_is_reported(tmp: Path) -> None:
+    install(tmp)
+    e = paper.request(user_id=1, user_name="Ava", ticker="AAPL", side="BUY",
+                      quantity=10, request_price=345.0, full_size=30, clips=3)
+    paper.fill(e["id"], 345.0, by="Jodie")
+    i = run("review", StubInteraction(1, "Ava"), member=StubUser(1, "Ava"))
+    said = i.text()
+    check("a half-built position shows up in the review",
+          "Started building, not finished" in said, said[:400])
+    check("with what never got added", "20 never added" in said, said[:500])
+
+
 def test_stale_requests_come_off_by_themselves(tmp: Path) -> None:
     """
     The filler cannot always get to things. Left alone, a request becomes an
@@ -1627,6 +1803,14 @@ if __name__ == "__main__":
         test_request_and_fill(root)
         test_cancel_and_reject(root)
         test_lifecycle(root)
+        test_horizon_is_part_of_the_plan(root)
+        test_overrunning_a_horizon_is_noticed(root)
+        test_closing_early_is_not_a_failure(root)
+        test_building_a_position_in_clips(root)
+        test_scaling_in_is_not_a_double_tap(root)
+        test_the_plan_is_per_person_not_per_book(root)
+        test_going_past_the_full_size_is_said(root)
+        test_an_unfinished_build_is_reported(root)
         test_stale_requests_come_off_by_themselves(root)
         test_a_stop_waiting_to_be_placed_never_expires(root)
         test_expiry_can_be_turned_off(root)

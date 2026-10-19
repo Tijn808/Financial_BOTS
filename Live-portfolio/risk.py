@@ -216,8 +216,16 @@ def check_request(
                 + f"), past the {config.MAX_GROSS_EXPOSURE_PCT:.0%} mark."
             )
 
-    if paper.is_duplicate(user_id, ticker, side, quantity,
-                          config.DUPLICATE_WINDOW_SECONDS):
+    # Scaling in is the one case where an identical repeat is deliberate: a
+    # build stated as three clips of ten is three identical orders, and
+    # refusing the second as a double-tap would block the exact thing the
+    # person said they were going to do.
+    building = paper.build_plan(user_id, ticker)
+    scaling  = bool(building and not building["complete"]
+                    and building["side"] == side)
+
+    if not scaling and paper.is_duplicate(user_id, ticker, side, quantity,
+                                          config.DUPLICATE_WINDOW_SECONDS):
         return Decision(
             False,
             f"You already requested {side} {quantity:,.0f} **${ticker}** in the "

@@ -558,7 +558,7 @@ class ConfirmRequest(ExpiringView):
 
     def __init__(self, *, user_id, user_name, ticker, side, quantity,
                  limit, target, stop, note, request_price, currency="",
-                 confirm_label=""):
+                 horizon="", full_size=None, clips=None, confirm_label=""):
         super().__init__(timeout=config.CONFIRM_TIMEOUT)
         # An unusually large trade is allowed, but it should not be possible to
         # wave through without reading the number. Putting the amount on the
@@ -569,6 +569,7 @@ class ConfirmRequest(ExpiringView):
             user_id=user_id, user_name=user_name, ticker=ticker, side=side,
             quantity=quantity, limit=limit, target=target, stop=stop,
             note=note, request_price=request_price, currency=currency,
+            horizon=horizon, full_size=full_size, clips=clips,
         )
         self.user_id = user_id
         self.done    = False
@@ -690,7 +691,9 @@ class ConfirmAction(ExpiringView):
 
 async def _assess(user_id: int, ticker: str, side: str, quantity: float,
                   limit: float | None, target: float | None,
-                  stop: float | None) -> tuple[object, "discord.Embed", dict]:
+                  stop: float | None, horizon: str = "",
+                  full_size: float | None = None,
+                  clips: int | None = None) -> tuple[object, "discord.Embed", dict]:
     """
     Price it, check it against the book, and say what it would be.
 
@@ -772,12 +775,35 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
         value = f"{_usd(cash_after)}\n{_share(cash_after, equity)} of the book",
         inline=True)
     embed.add_field(name="Book", value=_usd(equity), inline=True)
-    if target or stop:
+    # Scaling in. Stated once, carried forward, and reported against on every
+    # tranche after it, because "is this the last one" is the question people
+    # actually have in front of them and the one they most often get wrong.
+    plan = await asyncio.to_thread(paper.build_plan, user_id, ticker)
+    intended = full_size or (plan["full"] if plan else None)
+    if intended:
+        done   = (plan["built"] if plan else 0.0) + decision.quantity
+        used   = (plan["clips_used"] if plan else 0) + 1
+        total  = clips or (plan["clips_planned"] if plan else 1)
+        left   = intended - done
+        line   = (f"**clip {used} of {total}**\n"
+                  f"{done:,.0f} of {intended:,.0f} shares "
+                  f"({_share(done, intended)})")
+        if left > 1e-9:
+            line += f"\n{left:,.0f} still to add"
+        elif left < -1e-9:
+            line += f"\n**{abs(left):,.0f} past the full size**"
+        else:
+            line += "\n**this completes it**"
+        embed.add_field(name="Building the position", value=line, inline=True)
+
+    if target or stop or horizon:
         plan = []
         if target:
             plan.append(f"target {target:,.2f}")
         if stop:
             plan.append(f"stop {stop:,.2f}")
+        if horizon:
+            plan.append(f"**{paper.horizon_label(horizon)}**")
         embed.add_field(name="Your plan", value=" · ".join(plan), inline=True)
     if decision.note:
         embed.add_field(name="Adjusted", value=decision.note, inline=False)
@@ -790,6 +816,7 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
     return decision, embed, dict(
         ticker=ticker, side=side, quantity=decision.quantity, limit=limit,
         target=target, stop=stop, request_price=market, currency=native,
+        full_size=full_size, clips=clips,
         confirm_label=(f"Yes, {side.lower()} {_usd(value)} of {ticker}"
                        if decision.oversized else ""),
     )
@@ -797,15 +824,18 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
 
 async def _propose(interaction: discord.Interaction, ticker: str, side: str,
                    quantity: float, limit: float | None, target: float | None,
-                   stop: float | None, note: str) -> None:
+                   stop: float | None, note: str, horizon: str = "",
+                   full_size: float | None = None,
+                   clips: int | None = None) -> None:
     decision, embed, kw = await _assess(
-        interaction.user.id, ticker, side, quantity, limit, target, stop)
+        interaction.user.id, ticker, side, quantity, limit, target, stop,
+        horizon, full_size, clips)
     if not decision.ok:
         await interaction.followup.send(embed=embed, ephemeral=True)
         return
     await _send_view(interaction, embed=embed, view=ConfirmRequest(
         user_id=interaction.user.id, user_name=interaction.user.display_name,
-        note=note, **kw,
+        note=note, horizon=horizon, **kw,
     ))
 
 
@@ -1619,6 +1649,13 @@ async def on_command_error(interaction: discord.Interaction, error) -> None:
 
 # ── Requesting ────────────────────────────────────────────────────────────────
 
+_HORIZON_CHOICES = [
+    app_commands.Choice(name=f"{label} — {blurb}", value=key)
+    for key, (label, _days, blurb) in config.HORIZONS.items()
+]
+
+
+
 async def _size_autocomplete(interaction: discord.Interaction, current: str):
     """
     What a quantity is worth, while it is being typed.
@@ -1682,15 +1719,22 @@ async def _size_autocomplete(interaction: discord.Interaction, current: str):
     target="Optional — where you intend to take profit. /review checks it.",
     stop="Optional — where you intend to cut. /review checks it.",
     note="Optional — why. Worth filling in; /review reads it back.",
+    horizon="Optional — how long you mean to hold it. /review checks.",
+    full_size="Optional — the full position you are building to, in shares.",
+    clips="Optional — how many buys you mean to take to get there.",
 )
+@app_commands.choices(horizon=_HORIZON_CHOICES)
 @app_commands.autocomplete(quantity=_size_autocomplete)
 async def slash_buy(interaction: discord.Interaction, ticker: str, quantity: int,
                     limit: float | None = None, target: float | None = None,
-                    stop: float | None = None, note: str = ""):
+                    stop: float | None = None, note: str = "",
+                    horizon: str = "",
+                    full_size: int | None = None, clips: int | None = None):
     if not await _gate(interaction, need="trade"):
         return
     await interaction.response.defer()
-    await _propose(interaction, ticker, "BUY", float(quantity), limit, target, stop, note)
+    await _propose(interaction, ticker, "BUY", float(quantity), limit, target,
+                   stop, note, horizon, full_size, clips)
 
 
 @client.tree.command(name="sell", description="Request a sell — no price, she fills it")
@@ -1701,15 +1745,22 @@ async def slash_buy(interaction: discord.Interaction, ticker: str, quantity: int
     target="Optional — where you intend to take profit (for a short)",
     stop="Optional — where you intend to cut (for a short)",
     note="Optional — why",
+    horizon="Optional — how long you mean to hold it. /review checks.",
+    full_size="Optional — the full position you are building to, in shares.",
+    clips="Optional — how many buys you mean to take to get there.",
 )
+@app_commands.choices(horizon=_HORIZON_CHOICES)
 @app_commands.autocomplete(ticker=_held_autocomplete, quantity=_size_autocomplete)
 async def slash_sell(interaction: discord.Interaction, ticker: str, quantity: int,
                      limit: float | None = None, target: float | None = None,
-                     stop: float | None = None, note: str = ""):
+                     stop: float | None = None, note: str = "",
+                     horizon: str = "",
+                     full_size: int | None = None, clips: int | None = None):
     if not await _gate(interaction, need="trade"):
         return
     await interaction.response.defer()
-    await _propose(interaction, ticker, "SELL", float(quantity), limit, target, stop, note)
+    await _propose(interaction, ticker, "SELL", float(quantity), limit, target,
+                   stop, note, horizon, full_size, clips)
 
 
 @client.tree.command(name="close", description="Request closing your whole position")
@@ -3194,6 +3245,58 @@ def _review_plan(embed, plans) -> None:
     embed.add_field(name="Stuck to the plan", value=_clip(value, 1000), inline=False)
 
 
+def _review_horizon(embed, plans) -> None:
+    """
+    Whether trades lasted as long as they were meant to.
+
+    Only overrunning is reported. Closing early is a judgment made with
+    information nobody had at the start; treating it as a failure would push
+    people to sit in trades they want out of, which is the opposite of the
+    habit this is for.
+    """
+    said = [p for p in plans if p.get("horizon") and p.get("held_days") is not None]
+    if len(said) < config.HORIZON_MIN_SAMPLE:
+        return
+
+    over = [p for p in said if p["horizon_verdict"] == "held longer than planned"]
+    value = f"{len(said) - len(over)} of {len(said)} ran as long as you said"
+    if over:
+        value += "\n" + "\n".join(
+            f"`{p['ticker']:<6}` called a **{paper.horizon_label(p['horizon']).lower()}**, "
+            f"held {p['held_days']:,.0f} day(s)"
+            + ("  _(still open)_" if p["open"] else "")
+            for p in sorted(over, key=lambda r: -r["held_days"])[:4])
+        if len(over) >= len(said) / 2:
+            value += ("\n\nMore than half. A trade that outlives its plan is "
+                      "usually one that went the wrong way and got reclassified "
+                      "rather than closed.")
+    embed.add_field(name="Held as long as you meant to",
+                    value=_clip(value, 1000), inline=False)
+
+
+def _review_building(embed, user_id) -> None:
+    """Positions somebody started building and did not finish."""
+    data  = paper.load()
+    seen  = {e["ticker"] for e in data["entries"]
+             if e.get("kind", "TRADE") == "TRADE"
+             and str(e["user_id"]) == str(user_id) and e.get("full_size")}
+    rows  = []
+    for ticker in sorted(seen):
+        plan = paper.build_plan(user_id, ticker, data)
+        if not plan or plan["complete"]:
+            continue
+        rows.append(f"`{ticker:<6}` {plan['built']:,.0f} of {plan['full']:,.0f} "
+                    f"· clip {plan['clips_used']} of {plan['clips_planned']} "
+                    f"· {plan['left']:,.0f} never added")
+    if rows:
+        embed.add_field(
+            name  = "Started building, not finished",
+            value = _clip("\n".join(rows[:5]), 1000)
+                    + "\n\n_Half a position is a different trade from the one "
+                      "you planned, and usually a worse one._",
+            inline=False)
+
+
 def _review_trades(embed, stats) -> None:
     """The best and the worst, with whatever was written at the time."""
     for label, trade in (("Best trade", stats["best"]), ("Worst trade", stats["worst"])):
@@ -3262,6 +3365,9 @@ async def slash_review(interaction: discord.Interaction,
     _review_quality(embed, stats, plans)
     _review_names(embed, names)
     _review_plan(embed, plans)
+    _review_horizon(embed, plans)
+    if scope is not None:
+        await asyncio.to_thread(_review_building, embed, scope)
 
     for note in lessons.most_useful(lessons.review_notes(
             stats=stats, plans=plans, account=account,

@@ -317,3 +317,27 @@ BOOK_CURRENCY = "GBP"
 # enough that the free rate sources are not hammered.
 FX_MAX_AGE_SECONDS = 900
 FX_TIMEOUT_SECONDS = 8
+
+# ── How long a trade was meant to last ────────────────────────────────────────
+# A target and a stop say where you will get out. They say nothing about when,
+# and "when" is where most plans quietly fail: the day trade that is still open
+# three weeks later because it went the wrong way is the single most documented
+# mistake in retail trading, and it never feels like a decision at the time.
+#
+# Stated at entry, it becomes checkable afterwards. "You called this a day
+# trade and held it eleven days" is a fact about the person rather than about
+# the stock, which is the only kind of feedback worth giving.
+#
+# Each horizon is (label, longest it should run in days, what it means). The
+# bounds are deliberately generous: this is meant to catch a trade that has
+# drifted into being a different trade, not to police a day either way.
+HORIZONS = {
+    "day":      ("Day trade",  1,   "in and out the same session"),
+    "swing":    ("Swing",      15,  "a few days to a couple of weeks"),
+    "position": ("Position",   None, "weeks or months, no upper bound"),
+}
+
+# Below this many closed trades, nothing is said about somebody's horizons.
+# Overrunning once is an outcome; overrunning repeatedly is a habit, and only
+# the second is worth raising.
+HORIZON_MIN_SAMPLE = 4
