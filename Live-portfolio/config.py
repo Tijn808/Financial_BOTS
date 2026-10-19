@@ -318,6 +318,16 @@ BOOK_CURRENCY = "GBP"
 FX_MAX_AGE_SECONDS = 900
 FX_TIMEOUT_SECONDS = 8
 
+# ── Saying why ────────────────────────────────────────────────────────────────
+# A buy has to come with a reason. Not validated beyond being present: the
+# point is not the sentence, it is being made to stop for a second before
+# putting money on something. Somebody determined to say nothing can type a
+# slash and move on, and the fact that they chose to is itself worth having in
+# the log — /review reads these back, and "/" six times in a row says
+# something that six thoughtful notes would not.
+REQUIRE_NOTE = True
+
+
 # ── How long a trade was meant to last ────────────────────────────────────────
 # A target and a stop say where you will get out. They say nothing about when,
 # and "when" is where most plans quietly fail: the day trade that is still open

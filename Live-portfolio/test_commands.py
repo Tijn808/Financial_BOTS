@@ -215,6 +215,7 @@ def waiting(uid):
 
 def request(user_id, name, ticker, qty, side="buy", **kw) -> int:
     """Request and confirm, returning the entry id."""
+    kw.setdefault("note", "test")        # /buy will not run without one
     i = run(side, StubInteraction(user_id, name), ticker=ticker, quantity=qty, **kw)
     press(i, "Request it")
     return waiting(user_id)
@@ -653,6 +654,33 @@ def test_lifecycle(tmp: Path) -> None:
     check("/remove with an id drops that one", "Removed entry" in i.text(), i.text())
 
 
+def test_a_buy_has_to_say_why(tmp: Path) -> None:
+    """
+    Required, and deliberately not validated beyond being present. The point
+    is not the sentence, it is being made to stop for a second before putting
+    money on something.
+    """
+    print("\nsaying why")
+    install(tmp)
+    buy = command("buy")
+    note = next(p for p in buy.parameters if p.name == "note")
+    check("a reason is required on /buy", note.required)
+    check("and Discord asks for it early, not last",
+          [p.name for p in buy.parameters][:3] == ["ticker", "quantity", "note"],
+          str([p.name for p in buy.parameters]))
+
+    sell = next(p for p in command("sell").parameters if p.name == "note")
+    check("a sell is not gated the same way", not sell.required)
+
+    # A slash is a valid answer. Saying nothing should cost a keystroke, not
+    # be impossible, and choosing to is itself worth having in the log.
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=1, note="/")
+    press(i, "Request it")
+    queued = paper.pending()
+    check("a bare slash is accepted as an answer",
+          len(queued) == 1 and queued[0]["note"] == "/", str(queued))
+
+
 def test_horizon_is_part_of_the_plan(tmp: Path) -> None:
     """
     A target and a stop say where you get out. A horizon says when, and "when"
@@ -663,7 +691,7 @@ def test_horizon_is_part_of_the_plan(tmp: Path) -> None:
     install(tmp)
 
     i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10,
-            stop=320.0, horizon="day")
+            stop=320.0, horizon="day", note="test")
     check("the horizon is shown back before confirming",
           "Day trade" in i.text(), i.text()[:200])
     press(i, "Request it")
@@ -734,7 +762,7 @@ def test_building_a_position_in_clips(tmp: Path) -> None:
     install(tmp)
 
     i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10,
-            full_size=30, clips=3)
+            full_size=30, clips=3, note="test")
     said = i.text()
     check("it says which clip this is", "clip 1 of 3" in said, said[:400])
     check("and how far through the size it gets you",
@@ -744,14 +772,14 @@ def test_building_a_position_in_clips(tmp: Path) -> None:
     paper.fill(paper.pending()[0]["id"], 345.0, by="Jodie")
 
     # The second tranche knows what it is part of without restating it.
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10)
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10, note="test")
     said = i.text()
     check("the next clip remembers the plan", "clip 2 of 3" in said, said[:400])
     check("and counts what is already built", "20 of 30" in said, said[:400])
 
     press(i, "Request it")
     paper.fill(paper.pending()[0]["id"], 345.0, by="Jodie")
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10)
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10, note="test")
     check("the last one says it finishes the job",
           "completes it" in i.text(), i.text()[:400])
 
@@ -763,29 +791,29 @@ def test_scaling_in_is_not_a_double_tap(tmp: Path) -> None:
     """
     install(tmp)
     i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10,
-            full_size=30, clips=3)
+            full_size=30, clips=3, note="test")
     press(i, "Request it")
     paper.fill(paper.pending()[0]["id"], 345.0, by="Jodie")
 
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10)
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10, note="test")
     check("the next clip is not refused as a repeat",
           "double-tap" not in i.text(), i.text()[:200])
 
     # Without a build plan the guard still does its job.
     install(tmp)
-    i = run("buy", StubInteraction(2, "Ben"), ticker="MSFT", quantity=2)
+    i = run("buy", StubInteraction(2, "Ben"), ticker="MSFT", quantity=2, note="test")
     press(i, "Request it")
-    i = run("buy", StubInteraction(2, "Ben"), ticker="MSFT", quantity=2)
+    i = run("buy", StubInteraction(2, "Ben"), ticker="MSFT", quantity=2, note="test")
     check("an unplanned repeat is still caught",
           "double-tap" in i.text(), i.text()[:200])
 
     # And once the build is finished the exemption goes away with it.
     install(tmp)
     i = run("buy", StubInteraction(3, "Cat"), ticker="TSLA", quantity=10,
-            full_size=10, clips=1)
+            full_size=10, clips=1, note="test")
     press(i, "Request it")
     paper.fill(paper.pending()[0]["id"], 420.0, by="Jodie")
-    i = run("buy", StubInteraction(3, "Cat"), ticker="TSLA", quantity=10)
+    i = run("buy", StubInteraction(3, "Cat"), ticker="TSLA", quantity=10, note="test")
     check("a finished build stops exempting repeats",
           "double-tap" in i.text(), i.text()[:200])
 
@@ -812,7 +840,7 @@ def test_going_past_the_full_size_is_said(tmp: Path) -> None:
     e = paper.request(user_id=1, user_name="Ava", ticker="AAPL", side="BUY",
                       quantity=10, request_price=345.0, full_size=15, clips=2)
     paper.fill(e["id"], 345.0, by="Jodie")
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10)
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10, note="test")
     check("overshooting the intended size is pointed out",
           "past the full size" in i.text(), i.text()[:400])
 
@@ -933,7 +961,7 @@ def test_an_unusually_large_trade(tmp: Path) -> None:
     original = config.MAX_ORDER_USD
     config.MAX_ORDER_USD = 500.0
     try:
-        i = run("buy", StubInteraction(), ticker="AAPL", quantity=10)
+        i = run("buy", StubInteraction(), ticker="AAPL", quantity=10, note="test")
         said = i.text()
         check("an outsized trade is still offered", bool(i.views),
               "no confirmation was shown")
@@ -960,7 +988,7 @@ def test_an_unusually_large_trade(tmp: Path) -> None:
 def test_an_ordinary_trade_is_quiet(tmp: Path) -> None:
     print("\nan ordinary trade")
     install(tmp)
-    i = run("buy", StubInteraction(), ticker="AAPL", quantity=10)
+    i = run("buy", StubInteraction(), ticker="AAPL", quantity=10, note="test")
     said   = i.text()
     labels = [c.label for c in i.views[-1].children]
     check("a normal trade says nothing about caps",
@@ -1071,7 +1099,7 @@ def test_admin_and_channel(tmp: Path) -> None:
     install(tmp)
 
     i = StubInteraction(1, "Alice", channel_id=123)
-    asyncio.run(command("buy").callback(i, ticker="AAPL", quantity=1))
+    asyncio.run(command("buy").callback(i, ticker="AAPL", quantity=1, note="test"))
     check("/buy in the wrong channel is refused", "own trading channel" in i.text())
     i = StubInteraction(1, "Alice", channel_id=123)
     asyncio.run(command("status").callback(i))
@@ -1080,7 +1108,7 @@ def test_admin_and_channel(tmp: Path) -> None:
     i = run("halt", StubInteraction(1, "Admin"))
     check("/halt reports the halt", "halted" in i.text().lower(), i.text())
 
-    i = run("buy", StubInteraction(1, "Admin"), ticker="AAPL", quantity=1)
+    i = run("buy", StubInteraction(1, "Admin"), ticker="AAPL", quantity=1, note="test")
     check("/buy is refused while halted", "halted" in i.text().lower(), i.text())
     i = run("portfolio", StubInteraction(1, "Admin"))
     check("reading still works while halted", bool(i.embeds))
@@ -1484,7 +1512,7 @@ def test_dialogs_expire_visibly(tmp: Path) -> None:
     print("\nexpired dialogs")
     install(tmp)
 
-    i = run("buy", StubInteraction(1, "Alice"), ticker="AAPL", quantity=1)
+    i = run("buy", StubInteraction(1, "Alice"), ticker="AAPL", quantity=1, note="test")
     view = i.views[-1]
     check("the dialog knows its own message", view.message is not None)
 
@@ -1743,7 +1771,7 @@ def test_queue_commitment_is_visible(tmp: Path) -> None:
     original = config.MAX_ORDER_USD
     config.MAX_ORDER_USD = 10**9
     try:
-        i = run("buy", StubInteraction(2, "Bob"), ticker="MSFT", quantity=1000)
+        i = run("buy", StubInteraction(2, "Bob"), ticker="MSFT", quantity=1000, note="test")
         check("an unaffordable request is refused", not i.views, i.text())
         check("the refusal explains what is left",
               "The book holds" in i.text(), i.text())
@@ -1803,6 +1831,7 @@ if __name__ == "__main__":
         test_request_and_fill(root)
         test_cancel_and_reject(root)
         test_lifecycle(root)
+        test_a_buy_has_to_say_why(root)
         test_horizon_is_part_of_the_plan(root)
         test_overrunning_a_horizon_is_noticed(root)
         test_closing_early_is_not_a_failure(root)

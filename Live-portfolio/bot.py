@@ -974,6 +974,17 @@ class PaperBot(discord.Client):
                                 mention_author=False)
             return
 
+        # /buy makes you give a reason, so typing it as a message must not be
+        # the way around that. Recovery after downtime is exempt, and
+        # deliberately: refusing a request that survived the bot being off,
+        # because it lacked a note, would throw away the exact thing the
+        # recovery exists to save.
+        if config.REQUIRE_NOTE and parsed.side == "BUY" and not parsed.note:
+            await message.reply(
+                "Say why: `buy AAPL 10 note earnings runup`. A `/` will do if "
+                "you really have nothing to add.", mention_author=False)
+            return
+
         quantity = parsed.quantity
         if parsed.closing:
             held = await asyncio.to_thread(
@@ -1715,10 +1726,10 @@ async def _size_autocomplete(interaction: discord.Interaction, current: str):
 @app_commands.describe(
     ticker="Ticker symbol, e.g. AAPL",
     quantity="Number of shares",
+    note="Why. Required — / will do if you really have nothing to say.",
     limit="Optional — the most you will pay. Omitted means at market.",
     target="Optional — where you intend to take profit. /review checks it.",
     stop="Optional — where you intend to cut. /review checks it.",
-    note="Optional — why. Worth filling in; /review reads it back.",
     horizon="Optional — how long you mean to hold it. /review checks.",
     full_size="Optional — the full position you are building to, in shares.",
     clips="Optional — how many buys you mean to take to get there.",
@@ -1726,10 +1737,15 @@ async def _size_autocomplete(interaction: discord.Interaction, current: str):
 @app_commands.choices(horizon=_HORIZON_CHOICES)
 @app_commands.autocomplete(quantity=_size_autocomplete)
 async def slash_buy(interaction: discord.Interaction, ticker: str, quantity: int,
+                    note: str,
                     limit: float | None = None, target: float | None = None,
-                    stop: float | None = None, note: str = "",
-                    horizon: str = "",
+                    stop: float | None = None, horizon: str = "",
                     full_size: int | None = None, clips: int | None = None):
+    # Required rather than optional, and deliberately not validated beyond
+    # being present. The point is not the sentence, it is being made to stop
+    # for a second before putting money on something; somebody determined to
+    # say nothing can type a slash and move on, and the fact that they chose
+    # to is itself worth having in the log.
     if not await _gate(interaction, need="trade"):
         return
     await interaction.response.defer()

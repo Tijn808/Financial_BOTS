@@ -520,7 +520,7 @@ def _on_message(message, reading=True) -> StubChannel:
 
 def test_live_text_request_asks_before_queueing(tmp: Path) -> None:
     install(tmp)
-    message = StubMessage(101, "buy AAPL 10")
+    message = StubMessage(101, "buy AAPL 10 note earnings runup")
     _on_message(message)
     check("a typed request is answered", bool(message.replies))
     view = message.replies[-1]["view"]
@@ -528,6 +528,47 @@ def test_live_text_request_asks_before_queueing(tmp: Path) -> None:
           view is not None and paper.pending() == [])
     check("the confirmation belongs to whoever typed it",
           view is not None and view.user_id == message.author.id)
+
+
+def test_a_typed_buy_also_has_to_say_why(tmp: Path) -> None:
+    """
+    /buy makes you give a reason, so typing it as a message must not be the
+    way around that.
+    """
+    install(tmp)
+    message = StubMessage(101, "buy AAPL 10")
+    _on_message(message)
+    check("a typed buy with no reason is sent back",
+          len(message.replies) == 1
+          and "say why" in str(message.replies[0]["content"]).lower(),
+          str(message.replies))
+    check("and nothing is queued", paper.pending() == [])
+
+    message = StubMessage(102, "buy AAPL 10 note earnings")
+    _on_message(message)
+    check("with a reason it goes through",
+          message.replies and message.replies[-1]["view"] is not None,
+          str(message.replies))
+
+    # A sell is not gated, matching the slash commands.
+    message = StubMessage(103, "sell AAPL 10")
+    _on_message(message)
+    check("a sell still needs no reason",
+          message.replies and "say why" not in str(
+              message.replies[0]["content"] or "").lower(),
+          str(message.replies))
+
+
+def test_recovery_does_not_require_a_reason(tmp: Path) -> None:
+    """
+    Refusing a request that survived the bot being off, for lacking a note,
+    would throw away the exact thing the recovery exists to save.
+    """
+    install(tmp)
+    paper.mark_online()
+    _catch_up(StubChannel([StubMessage(101, "buy AAPL 10", hours_ago=1)]))
+    check("a recovered buy with no reason is still queued",
+          len(paper.pending()) == 1, str(paper.pending()))
 
 
 def test_live_conversation_is_left_alone(tmp: Path) -> None:
@@ -567,7 +608,7 @@ def test_live_message_advances_the_mark(tmp: Path) -> None:
 
 def test_live_refusal_is_explained(tmp: Path) -> None:
     install(tmp)
-    message = StubMessage(101, "buy AAPL 10000")
+    message = StubMessage(101, "buy AAPL 10000 note going big")
     _on_message(message)
     embed = message.replies[-1]["embed"] if message.replies else None
     check("an impossible request is refused with a reason",
@@ -1098,6 +1139,8 @@ def main() -> None:
 
     print("\nRequests typed while it is running")
     for fn in (test_live_text_request_asks_before_queueing,
+               test_a_typed_buy_also_has_to_say_why,
+               test_recovery_does_not_require_a_reason,
                test_live_conversation_is_left_alone,
                test_live_malformed_sigil_gets_help,
                test_live_messages_elsewhere_are_ignored,
