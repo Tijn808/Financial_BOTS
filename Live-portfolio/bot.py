@@ -966,6 +966,36 @@ class PaperBot(discord.Client):
             note=parsed.note, **kw,
         ))
 
+    async def _expire_stale(self) -> None:
+        """
+        Clear out requests nobody got to in time, and say whose they were.
+
+        Silently dropping somebody's request would be worse than leaving it:
+        they would find out by noticing it had gone. So everyone who had one
+        is named, and told they can send it again.
+        """
+        gone = await asyncio.to_thread(paper.expire_stale)
+        if not gone:
+            return
+
+        lines = [f"`#{e['id']}` {e['side']} {e['quantity']:,.0f} ${e['ticker']} "
+                 f"· {e['user_name']} · asked {_age(e['requested_at'])} ago"
+                 for e in gone]
+        owners = " ".join(sorted({_ping_user(e["user_id"]) for e in gone
+                                  if _ping_user(e["user_id"])}))
+        await self._post(discord.Embed(
+            title       = f"Taken off the queue ({len(gone)})",
+            description = (f"{_join_capped(lines, 1800)}\n\nThese sat unfilled "
+                           f"for {config.REQUEST_EXPIRY_HOURS:g} hours, so they "
+                           "have come off rather than being placed at a price "
+                           "the idea never had. Send them again if you still "
+                           "want them.\n\nNothing is wrong and nobody is in "
+                           "trouble. Stops waiting to be placed are never "
+                           "expired."),
+            color       = COLORS["info"],
+        ), content=owners or None)
+        await self.refresh_board()
+
     # -- picking up after being off ---------------------------------------
 
     async def _catch_up(self) -> None:
@@ -1486,6 +1516,8 @@ class PaperBot(discord.Client):
         # absence is known to the minute rather than to the last restart.
         await asyncio.to_thread(paper.mark_online)
 
+        await self._expire_stale()
+
         items = await asyncio.to_thread(paper.pending)
         await self.refresh_board()
 
@@ -1834,13 +1866,48 @@ async def _restable_autocomplete(interaction: discord.Interaction, current: str)
 slash_placed.autocomplete("entry")(_restable_autocomplete)
 
 
-@client.tree.command(name="cancel", description="Cancel one of your pending requests")
-@app_commands.describe(entry="Which request — start typing to pick one")
+@client.tree.command(name="cancel",
+                    description="Pull a request off the queue, or all of yours")
+@app_commands.describe(
+    entry="Which request. Leave it out to clear everything of yours.")
 @app_commands.autocomplete(entry=_my_pending_autocomplete)
-async def slash_cancel(interaction: discord.Interaction, entry: int):
+async def slash_cancel(interaction: discord.Interaction, entry: int | None = None):
     if not await _gate(interaction, need="trade"):
         return
     await interaction.response.defer()
+
+    # No id means all of them. Somebody whose five requests have gone stale
+    # while the filler was away should not have to run this five times.
+    if entry is None:
+        mine = [e for e in await asyncio.to_thread(paper.pending)
+                if e["user_id"] == str(interaction.user.id)
+                and e.get("order_type") not in paper.PROTECTIVE]
+        if not mine:
+            await interaction.followup.send(
+                "You have nothing waiting on the queue.", ephemeral=True)
+            return
+
+        lines = [f"`#{e['id']}` {e['side']} {e['quantity']:,.0f} ${e['ticker']} "
+                 f"· asked {_age(e['requested_at'])} ago" for e in mine]
+
+        async def commit(inner: discord.Interaction):
+            gone = await asyncio.to_thread(paper.cancel_all, interaction.user.id)
+            await inner.followup.send(embed=discord.Embed(
+                title       = f"Cleared {len(gone)}",
+                description = "Your queue is empty. Any stop waiting to be "
+                              "placed is untouched.",
+                color       = COLORS["info"]))
+            await client.refresh_board()
+
+        await _send_view(
+            interaction,
+            embed = discord.Embed(
+                title       = f"Clear all {len(mine)} of your requests?",
+                description = _join_capped(lines, 1800),
+                color       = COLORS["refused"]),
+            view  = ConfirmAction(user_id=interaction.user.id, on_confirm=commit,
+                                  label=f"Yes, clear all {len(mine)}"))
+        return
 
     try:
         cancelled = await asyncio.to_thread(

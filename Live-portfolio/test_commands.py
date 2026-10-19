@@ -653,6 +653,99 @@ def test_lifecycle(tmp: Path) -> None:
     check("/remove with an id drops that one", "Removed entry" in i.text(), i.text())
 
 
+def test_stale_requests_come_off_by_themselves(tmp: Path) -> None:
+    """
+    The filler cannot always get to things. Left alone, a request becomes an
+    opinion about a price that no longer exists, and filling it then is worse
+    than not filling it.
+    """
+    print("\nrequests that nobody got to")
+    install(tmp)
+
+    old   = paper.request(user_id=1, user_name="Ava", ticker="AAPL", side="BUY",
+                          quantity=10, request_price=345.0)
+    fresh = paper.request(user_id=1, user_name="Ava", ticker="MSFT", side="BUY",
+                          quantity=2, request_price=530.0)
+    # Age the first one past the limit.
+    with paper._lock:
+        data = paper.load()
+        for e in data["entries"]:
+            if e["id"] == old["id"]:
+                e["requested_at"] = (datetime.now(timezone.utc)
+                                     - timedelta(hours=config.REQUEST_EXPIRY_HOURS + 1)
+                                     ).isoformat()
+        paper.save(data)
+
+    gone = paper.expire_stale()
+    left = {e["ticker"] for e in paper.pending()}
+    check("a request nobody filled comes off on its own",
+          [e["id"] for e in gone] == [old["id"]], str(gone))
+    check("and a fresh one is left alone", left == {"MSFT"}, str(left))
+    check("the reason is recorded, not just the cancellation",
+          "expired" in (gone[0].get("reject_reason") or ""),
+          str(gone[0].get("reject_reason")))
+
+
+def test_a_stop_waiting_to_be_placed_never_expires(tmp: Path) -> None:
+    """It is protecting a position that still exists."""
+    install(tmp)
+    stop = paper.request(user_id=1, user_name="Ava", ticker="AAPL", side="SELL",
+                         quantity=10, request_price=345.0,
+                         order_type=paper.STOP, trigger=300.0)
+    with paper._lock:
+        data = paper.load()
+        for e in data["entries"]:
+            e["requested_at"] = (datetime.now(timezone.utc)
+                                 - timedelta(days=30)).isoformat()
+        paper.save(data)
+
+    gone = paper.expire_stale()
+    check("a month-old stop is still waiting to be placed",
+          gone == [] and len(paper.pending()) == 1, f"{gone} / {paper.pending()}")
+
+
+def test_expiry_can_be_turned_off(tmp: Path) -> None:
+    install(tmp)
+    paper.request(user_id=1, user_name="Ava", ticker="AAPL", side="BUY",
+                  quantity=10, request_price=345.0)
+    with paper._lock:
+        data = paper.load()
+        for e in data["entries"]:
+            e["requested_at"] = (datetime.now(timezone.utc)
+                                 - timedelta(days=30)).isoformat()
+        paper.save(data)
+    check("zero hours means nothing ever expires",
+          paper.expire_stale(0) == [] and len(paper.pending()) == 1)
+
+
+def test_clearing_the_whole_queue(tmp: Path) -> None:
+    print("\nclearing a queue in one go")
+    install(tmp)
+    for t in ("AAPL", "MSFT", "TSLA"):
+        paper.request(user_id=1, user_name="Ava", ticker=t, side="BUY",
+                      quantity=2, request_price=100.0)
+    paper.request(user_id=2, user_name="Ben", ticker="NVDA", side="BUY",
+                  quantity=2, request_price=180.0)
+
+    i = run("cancel", StubInteraction(1, "Ava"))
+    check("it asks before clearing", bool(i.views), "nothing to confirm")
+    check("and lists what would go",
+          all(t in i.text() for t in ("AAPL", "MSFT", "TSLA")), i.text()[:200])
+    check("somebody else's request is not offered up",
+          "NVDA" not in i.text(), i.text()[:200])
+
+    press(i, "Yes, clear all 3")
+    left = {e["user_name"] for e in paper.pending()}
+    check("only theirs is cleared", left == {"Ben"}, str(left))
+
+
+def test_clearing_an_empty_queue_says_so(tmp: Path) -> None:
+    install(tmp)
+    i = run("cancel", StubInteraction(1, "Ava"))
+    check("with nothing waiting it just says so",
+          "nothing waiting" in i.text().lower(), i.text()[:120])
+
+
 def test_an_unusually_large_trade(tmp: Path) -> None:
     """
     Size is a judgment, not an impossibility. An outsized trade is allowed,
@@ -1534,6 +1627,11 @@ if __name__ == "__main__":
         test_request_and_fill(root)
         test_cancel_and_reject(root)
         test_lifecycle(root)
+        test_stale_requests_come_off_by_themselves(root)
+        test_a_stop_waiting_to_be_placed_never_expires(root)
+        test_expiry_can_be_turned_off(root)
+        test_clearing_the_whole_queue(root)
+        test_clearing_an_empty_queue_says_so(root)
         test_an_unusually_large_trade(root)
         test_an_ordinary_trade_is_quiet(root)
         test_shorting_through_commands(root)

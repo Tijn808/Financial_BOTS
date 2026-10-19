@@ -245,6 +245,18 @@ AWARD_MIN_TRADES = 3
 # gate inside the bot is bookkeeping for no added safety.
 TRADER_ROLE = ""
 
+# How long a request may sit on the queue before it is taken off.
+#
+# A request is an opinion about a price. Two days later it is an opinion about
+# a price that no longer exists, and filling it then is worse than not filling
+# it at all: the person has moved on and the filler is placing yesterday's
+# trade at today's price. Nobody has to tidy up, and nobody is quietly left
+# holding a request they have forgotten about.
+#
+# Stops waiting to be placed never expire — they protect a position that still
+# exists. Set to 0 to turn expiry off entirely.
+REQUEST_EXPIRY_HOURS = 24
+
 # Seconds a confirmation dialog stays clickable before it expires unused.
 CONFIRM_TIMEOUT = 30
 

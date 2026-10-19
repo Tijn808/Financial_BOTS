@@ -1213,6 +1213,62 @@ def snapshot(marks: dict[str, float] | None = None,
     return taken
 
 
+def expire_stale(max_age_hours: float | None = None) -> list[dict]:
+    """
+    Take requests off the queue once the idea behind them has gone stale.
+
+    A request is an opinion about a price. Left on the queue for two days it
+    is an opinion about a price that no longer exists, and filling it is worse
+    than not filling it — the person who asked has moved on, and the filler is
+    being asked to place yesterday's trade at today's price.
+
+    Protective orders are exempt. A stop waiting to be placed is protecting a
+    position that still exists, and quietly dropping it would leave the book
+    unguarded without anybody being told.
+    """
+    hours  = config.REQUEST_EXPIRY_HOURS if max_age_hours is None else max_age_hours
+    if not hours:
+        return []
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+
+    gone: list[dict] = []
+    with _lock:
+        data = load()
+        for entry in data["entries"]:
+            if (entry.get("kind", "TRADE") != "TRADE"
+                    or entry.get("status") != PENDING
+                    or entry.get("order_type") in PROTECTIVE):
+                continue
+            if _ts(entry["requested_at"]) >= cutoff:
+                continue
+            entry["status"]        = CANCELLED
+            entry["cancelled_at"]  = _now()
+            entry["reject_reason"] = f"expired after {hours:g}h unfilled"
+            gone.append(dict(entry))
+        if gone:
+            save(data)
+    return gone
+
+
+def cancel_all(user_id: int) -> list[dict]:
+    """Everything of theirs still waiting. Protective orders stay."""
+    gone: list[dict] = []
+    with _lock:
+        data = load()
+        for entry in data["entries"]:
+            if (entry.get("kind", "TRADE") != "TRADE"
+                    or entry.get("status") != PENDING
+                    or entry.get("order_type") in PROTECTIVE
+                    or entry["user_id"] != str(user_id)):
+                continue
+            entry["status"]       = CANCELLED
+            entry["cancelled_at"] = _now()
+            gone.append(dict(entry))
+        if gone:
+            save(data)
+    return gone
+
+
 def content_intent_ok() -> bool:
     """Did the last run find that message text comes through? Unknown is no."""
     return bool(load().get("message_content_ok"))
