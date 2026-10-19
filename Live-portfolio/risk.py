@@ -58,6 +58,7 @@ def check_request(
     target: float | None = None,
     stop: float | None = None,
     marks: dict[str, float] | None = None,
+    currency: str = "",
 ) -> Decision:
     ticker = ticker.upper()
     side   = side.upper()
@@ -164,7 +165,8 @@ def check_request(
 
     # Cash, counting what the queue has already promised away.
     if side == "BUY":
-        fee       = paper.commission(quantity, basis)
+        fee       = (paper.commission(quantity, basis, currency)
+                     + paper.fx_fee(quantity, basis, currency))
         free      = account.cash - spoken_for
         if notional + fee > free:
             detail = (f"The book holds {account.cash:,.2f}"

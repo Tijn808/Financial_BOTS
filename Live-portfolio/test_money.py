@@ -260,9 +260,13 @@ def test_a_pence_fill_is_not_booked_a_hundred_times_over() -> None:
     book, position, row, said = _book_a_fill("SHEL.L", "GBp", 3938.0)
     check("a pence fill books at the right price",
           abs(position["avg_cost"] - 39.38) < 0.01, str(position["avg_cost"]))
+    # 100 at £39.38 is £3,938, plus IG's UK commission. The point of the
+    # check is the 3,938 rather than the commission, so the tolerance is the
+    # commission's size and no more.
+    spent = config.STARTING_CASH - book.cash
     check("and costs the book what it should",
-          abs((config.STARTING_CASH - book.cash) - 3938.0) < 1.0,
-          f"spent {config.STARTING_CASH - book.cash:,.2f}")
+          abs(spent - 3938.0) <= config.COMMISSION_MIN_UK + 1.0,
+          f"spent {spent:,.2f}")
     check("what she typed is kept, so the fill can be checked against IG",
           row["native_price"] == 3938.0, str(row.get("native_price")))
     check("and the conversion is shown rather than done silently",

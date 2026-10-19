@@ -138,40 +138,51 @@ ALLOW_SHORTS = True
 MAX_PENDING_PER_USER = 6
 
 # ── Commission and fees — a FALLBACK ONLY ─────────────────────────────────────
-# These trades are real, so the costs are real and Jodie can read them off the
-# confirmation. `/fill` takes the actual number, and when it is given these
-# formulas are not used at all.
+# The account is an IG CFD account, so these are IG's share CFD charges rather
+# than the per-share schedule a US broker would use. They are a fallback: /fill
+# takes the real number off the confirmation, and when it is given none of this
+# is used. Anything produced here is labelled an estimate wherever it appears,
+# and /reconcile squares the book against the account afterwards.
 #
-# They exist for the case where nobody looked it up, and anything they produce
-# is labelled as an estimate wherever it appears. `/reconcile` then squares the
-# book against the real account balance, which catches whatever the estimates
-# got wrong along with interest, corporate actions and anything else nobody
-# modelled.
-#
-# Shaped like a real per-share schedule so the fallback is at least the right
-# order of magnitude.
-COMMISSION_PER_SHARE = 0.005
-COMMISSION_FLAT      = 0.0
-COMMISSION_MIN       = 1.00
-COMMISSION_MAX_PCT   = 0.01
+# Figures from ig.com/uk/charges and IG's share CFD help pages, checked
+# 19 October 2026. IG changes these, so they are worth re-reading occasionally.
 
-# Regulatory fees, charged on SALES ONLY — which is why they are modelled
-# separately from commission rather than folded into it. Small, but genuinely
-# asymmetric, and free realism.
-#
-# SEC Section 31: $20.60 per $1,000,000 of proceeds, the rate in force from
-# 4 April 2026 (sec.gov fee rate advisory 2026-2). It is reset by legislation
-# and has been $0.00 for stretches, so it is worth re-checking.
-SEC_FEE_PER_MILLION = 20.60
+# UK shares: a percentage of consideration, with a minimum per deal. IG quotes
+# 0.10% for FTSE 350 names and 0.35% outside it. The book does not know index
+# membership, so it uses the cheaper rate and under-estimates a small cap
+# rather than over-estimating everything.
+COMMISSION_PCT_UK = 0.0010
+COMMISSION_MIN_UK = 10.00        # GBP, online
 
-# FINRA Trading Activity Fee, per share sold, with a floor and a ceiling.
-# NOTE: third-party sources disagree on the rate — 0.000166 and 0.000195 both
-# appear — and FINRA's own schedule was not confirmed. The number below is a
-# placeholder of the right magnitude; check finra.org before treating it as
-# exact. It changes a sale's cost by cents, so nothing here hinges on it.
-FINRA_TAF_PER_SHARE = 0.000166
-FINRA_TAF_MIN       = 0.01
-FINRA_TAF_MAX       = 9.79
+# US shares: two cents a share, with a minimum per deal.
+COMMISSION_PER_SHARE_US = 0.02
+COMMISSION_MIN_US       = 15.00  # USD, online
+
+# The one that actually costs money here. IG converts at 0.8% whenever a trade
+# is denominated in anything other than the account currency, charged on the
+# way in and again on the way out. On a £25,000 US position that is £200 each
+# way against roughly £12 of commission, so it dwarfs everything else on this
+# page and is the main reason a US trade has to clear a wider bar than a UK one
+# before it is worth doing.
+FX_FEE_PCT = 0.008
+
+# CFDs are not a transfer of title, so no stamp duty. This is the one place the
+# account type changes the cost rather than just the rate: on a share dealing
+# account a UK purchase would pay 0.5% here.
+STAMP_DUTY_PCT = 0.0
+
+# Overnight funding, charged on positions held past 22:00 UK. A CFD long is a
+# borrowed position, so it pays to be held — not the same thing as the short
+# borrow below, and it applies to ordinary longs that a cash account holds for
+# free. IG charges the relevant interbank rate plus 3% admin on shares. The
+# benchmark is not published per asset and moves, so it is a setting rather
+# than a constant and is deliberately approximate.
+OVERNIGHT_ADMIN_PCT = 0.03
+BENCHMARK_RATE      = 0.04       # roughly SONIA/SOFR; re-check if rates move
+
+# Kept so a non-IG account could be modelled without rewriting the maths.
+COMMISSION_FLAT    = 0.0
+COMMISSION_MAX_PCT = 0.0
 
 # ── Short borrow — also a fallback ────────────────────────────────────────────
 # A short is not free to hold, and hard-to-borrow small caps run from 20% to

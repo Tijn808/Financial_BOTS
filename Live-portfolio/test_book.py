@@ -18,11 +18,13 @@ No network: nothing here asks the feed for anything.
 """
 
 import sys
+import time
 import tempfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import config
+import money
 import paper
 import risk
 
@@ -65,23 +67,27 @@ def fresh_book(tmp: Path) -> None:
 
 
 def zero_costs() -> None:
-    config.COMMISSION_PER_SHARE = 0.0
-    config.COMMISSION_FLAT      = 0.0
-    config.COMMISSION_MIN       = 0.0
-    config.COMMISSION_MAX_PCT   = 0.0
-    config.SEC_FEE_PER_MILLION  = 0.0
-    config.FINRA_TAF_PER_SHARE  = 0.0
-    config.FINRA_TAF_MIN        = 0.0
+    """Costs off, so a test about the arithmetic is only about the arithmetic."""
+    config.COMMISSION_PCT_UK       = 0.0
+    config.COMMISSION_MIN_UK       = 0.0
+    config.COMMISSION_PER_SHARE_US = 0.0
+    config.COMMISSION_MIN_US       = 0.0
+    config.COMMISSION_FLAT         = 0.0
+    config.COMMISSION_MAX_PCT      = 0.0
+    config.FX_FEE_PCT              = 0.0
+    config.STAMP_DUTY_PCT          = 0.0
 
 
 def real_costs() -> None:
-    config.COMMISSION_PER_SHARE = 0.005
-    config.COMMISSION_FLAT      = 0.0
-    config.COMMISSION_MIN       = 1.00
-    config.COMMISSION_MAX_PCT   = 0.01
-    config.SEC_FEE_PER_MILLION  = 20.60
-    config.FINRA_TAF_PER_SHARE  = 0.000166
-    config.FINRA_TAF_MIN        = 0.01
+    """IG's share CFD schedule, as config ships it."""
+    config.COMMISSION_PCT_UK       = 0.0010
+    config.COMMISSION_MIN_UK       = 10.00
+    config.COMMISSION_PER_SHARE_US = 0.02
+    config.COMMISSION_MIN_US       = 15.00
+    config.COMMISSION_FLAT         = 0.0
+    config.COMMISSION_MAX_PCT      = 0.0
+    config.FX_FEE_PCT              = 0.008
+    config.STAMP_DUTY_PCT          = 0.0
 
 
 def ask(user_id, ticker, side, qty, request_price=100.0, name="Tester", **kw):
@@ -289,39 +295,72 @@ def test_averaging_and_partial(tmp: Path) -> None:
 # ── Costs ─────────────────────────────────────────────────────────────────────
 
 def test_costs(tmp: Path) -> None:
-    print("\ncommission and regulatory fees")
+    """
+    IG's share CFD schedule: a percentage with a floor on UK names, per share
+    with a floor on US ones, and conversion on anything not in book currency.
+    """
+    print("\ncommission and conversion")
     fresh_book(tmp); real_costs()
+    money._rates.clear()
+    money._rates[("USD", "GBP")] = (0.75, time.time())
 
-    check("the per-share rate applies above the minimum",
-          close_to(paper.commission(1_000, 100.0), 5.00))
-    check("the minimum applies to a small trade",
-          close_to(paper.commission(10, 100.0), 1.00))
-    check("the cap stops the minimum swallowing a tiny trade",
-          close_to(paper.commission(1, 10.0), 0.10))
+    # UK: 0.10% of consideration, floored at £10.
+    check("a UK trade pays a percentage of what it is worth",
+          close_to(paper.commission(1_000, 100.0, "GBP"), 100.0),
+          f"{paper.commission(1_000, 100.0, 'GBP')}")
+    check("and a small UK trade pays the floor instead",
+          close_to(paper.commission(10, 100.0, "GBP"), 10.0),
+          f"{paper.commission(10, 100.0, 'GBP')}")
+    check("a pence quote is the same market, so the same schedule",
+          close_to(paper.commission(1_000, 100.0, "GBp"),
+                   paper.commission(1_000, 100.0, "GBP")))
 
-    check("regulatory fees are not charged on a buy",
-          close_to(paper.reg_fees("BUY", 1_000, 100.0), 0.0))
-    sell_fees = paper.reg_fees("SELL", 1_000, 100.0)
-    check("they are charged on a sell", sell_fees > 0, f"{sell_fees}")
-    # $100,000 of proceeds at $20.60/$1M = $2.06, plus TAF on 1,000 shares.
-    check("the SEC portion is proportional to proceeds",
-          close_to(sell_fees, 2.06 + max(1_000 * 0.000166, 0.01), 0.02),
-          f"{sell_fees}")
+    # US: 2c a share, floored at $15, both converted into book money.
+    check("a US trade pays per share, converted",
+          close_to(paper.commission(1_000, 100.0, "USD"), 20.0 * 0.75),
+          f"{paper.commission(1_000, 100.0, 'USD')}")
+    check("and a small US trade pays the converted floor",
+          close_to(paper.commission(10, 100.0, "USD"), 15.0 * 0.75),
+          f"{paper.commission(10, 100.0, 'USD')}")
 
-    comm = paper.commission(100, 50.0)
+    # Conversion: both ways, and much the larger of the two.
+    check("nothing is converted when it is already book money",
+          close_to(paper.fx_fee(1_000, 100.0, "GBP"), 0.0))
+    check("a US trade pays conversion on its whole value",
+          close_to(paper.fx_fee(1_000, 100.0, "USD"), 100_000 * 0.008),
+          f"{paper.fx_fee(1_000, 100.0, 'USD')}")
+    check("conversion is charged on the way out too",
+          close_to(paper.reg_fees("SELL", 1_000, 100.0, "USD"), 800.0))
+    check("and it dwarfs the commission beside it",
+          paper.fx_fee(1_000, 100.0, "USD")
+          > 10 * paper.commission(1_000, 100.0, "USD"))
+
+    # A CFD is not a transfer of title, so no stamp duty either way.
+    check("a CFD buy pays no stamp duty",
+          close_to(paper.reg_fees("BUY", 1_000, 100.0, "GBP"), 0.0))
+    original_stamp = config.STAMP_DUTY_PCT
+    config.STAMP_DUTY_PCT = 0.005
+    try:
+        check("but the arithmetic is there if an account ever pays it",
+              close_to(paper.reg_fees("BUY", 1_000, 100.0, "GBP"), 500.0))
+        check("and it lands on purchases only",
+              close_to(paper.reg_fees("SELL", 1_000, 100.0, "GBP"), 0.0))
+    finally:
+        config.STAMP_DUTY_PCT = original_stamp
+
+    # Through the book.
+    comm = paper.commission(100, 50.0, "GBP")
     trade(1, "EEE", "BUY", 100, 50.0)
     acct = paper.Book()
-    check("a buy costs the value plus commission only",
+    check("a buy costs the value plus commission",
           close_to(acct.cash, config.STARTING_CASH - 5_000 - comm), f"{acct.cash}")
     check("commission is tracked", close_to(acct.fees, comm))
-    check("no regulatory fee on the buy", close_to(acct.reg_fees, 0.0))
     check("average cost stays the clean price",
           close_to(acct.positions()["EEE"]["avg_cost"], 50.0))
 
     trade(1, "EEE", "SELL", 100, 50.0)
     acct = paper.Book()
-    check("the sell adds a regulatory fee", acct.reg_fees > 0, f"{acct.reg_fees}")
-    check("a flat round trip loses both commissions and the sell fee",
+    check("a flat round trip loses both commissions",
           close_to(acct.cash, config.STARTING_CASH - comm * 2 - acct.reg_fees),
           f"{acct.cash}")
     check("realised P&L is net of every cost",
@@ -329,8 +368,31 @@ def test_costs(tmp: Path) -> None:
 
     zero_costs()
     check("costs can be switched off entirely",
-          close_to(paper.commission(100, 50.0), 0.0)
-          and close_to(paper.reg_fees("SELL", 100, 50.0), 0.0))
+          close_to(paper.commission(100, 50.0, "GBP"), 0.0)
+          and close_to(paper.reg_fees("SELL", 100, 50.0, "USD"), 0.0))
+    real_costs()
+
+
+def test_overnight_funding(tmp: Path) -> None:
+    """
+    A CFD long is a borrowed position, so it costs money to hold. A cash
+    account would not pay this, and it is the cost people most often forget
+    exists at all.
+    """
+    print("\novernight funding")
+    long_rate  = paper.funding_rate("BUY")
+    short_rate = paper.funding_rate("SELL")
+    check("a long pays the benchmark plus the admin fee",
+          close_to(long_rate, config.BENCHMARK_RATE + config.OVERNIGHT_ADMIN_PCT),
+          f"{long_rate}")
+    check("holding a long is not free, unlike in a cash account",
+          long_rate > 0, f"{long_rate}")
+    check("a short has the admin fee taken off the benchmark",
+          close_to(short_rate,
+                   max(0.0, config.OVERNIGHT_ADMIN_PCT - config.BENCHMARK_RATE)),
+          f"{short_rate}")
+    check("and it never pays the book to be short",
+          short_rate >= 0, f"{short_rate}")
 
 
 # ── Shorting and borrow ───────────────────────────────────────────────────────
@@ -1809,6 +1871,7 @@ if __name__ == "__main__":
         test_buy_and_sell(root)
         test_averaging_and_partial(root)
         test_costs(root)
+        test_overnight_funding(root)
         test_shorting(root)
         test_borrow(root)
         test_snapshots_and_drawdown(root)

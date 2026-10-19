@@ -34,6 +34,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import config
+import money
 
 _BOOK_FILE = Path("state/book.json")
 _ET        = ZoneInfo("America/New_York")
@@ -270,35 +271,85 @@ def set_halted(halted: bool, by: str) -> None:
 
 # ── Costs ─────────────────────────────────────────────────────────────────────
 
-def commission(quantity: float, price: float) -> float:
-    fee   = config.COMMISSION_FLAT + config.COMMISSION_PER_SHARE * quantity
-    fee   = max(fee, config.COMMISSION_MIN)
-    value = quantity * price
+def commission(quantity: float, price: float, currency: str = "") -> float:
+    """
+    IG's share CFD commission, per side.
+
+    Charged differently by market: UK shares are a percentage of consideration
+    with a floor, US shares are per share with a floor. `price` is in book
+    money; `currency` says which market the instrument actually trades in,
+    since that is what decides the schedule rather than what the book is
+    denominated in.
+    """
+    value = abs(quantity) * price
+    major, _ = money.normalise(currency or config.BOOK_CURRENCY)
+
+    if major == "USD":
+        # Quoted in dollars, so the floor is too; the book is not.
+        fee   = abs(quantity) * config.COMMISSION_PER_SHARE_US
+        floor = config.COMMISSION_MIN_US
+        fee   = money.to_book(max(fee, floor), "USD")
+    else:
+        fee = max(value * config.COMMISSION_PCT_UK, config.COMMISSION_MIN_UK)
+
+    fee += config.COMMISSION_FLAT
     if config.COMMISSION_MAX_PCT:
         fee = min(fee, value * config.COMMISSION_MAX_PCT)
     return round(fee, 2)
 
 
-def reg_fees(side: str, quantity: float, price: float) -> float:
+def fx_fee(quantity: float, price: float, currency: str = "") -> float:
     """
-    SEC Section 31 and FINRA's activity fee — charged on sales only.
+    What IG takes for converting, charged each way on anything not in the
+    account currency.
 
-    Modelled apart from commission precisely because they are one-sided: a
-    round trip is not symmetric, and a book that charges both ends equally
-    quietly misstates the cost of getting out.
+    Separate from commission because it is much the larger of the two and
+    behaves differently: it scales with the whole trade rather than with the
+    share count, so it is the thing that decides whether a US trade is worth
+    doing at all from a pound account.
     """
-    if side.upper() != "SELL":
+    major, _ = money.normalise(currency or config.BOOK_CURRENCY)
+    if major == config.BOOK_CURRENCY or not config.FX_FEE_PCT:
         return 0.0
-    proceeds = quantity * price
-    sec      = proceeds / 1_000_000.0 * config.SEC_FEE_PER_MILLION
-    taf      = min(max(quantity * config.FINRA_TAF_PER_SHARE,
-                       config.FINRA_TAF_MIN), config.FINRA_TAF_MAX)
-    return round(sec + taf, 2)
+    return round(abs(quantity) * price * config.FX_FEE_PCT, 2)
 
 
-def total_cost(side: str, quantity: float, price: float) -> tuple[float, float]:
-    """(commission, regulatory fees) for a trade."""
-    return commission(quantity, price), reg_fees(side, quantity, price)
+def reg_fees(side: str, quantity: float, price: float,
+             currency: str = "") -> float:
+    """
+    The costs that are not commission: conversion, and stamp duty if the
+    account ever pays it.
+
+    Modelled apart from commission because they are not symmetric with it.
+    Conversion is charged both ways and scales with value; stamp duty, on an
+    account that pays it, lands on purchases only. A CFD account pays no stamp
+    duty, so that term is zero here and the arithmetic still says why.
+    """
+    fees = fx_fee(quantity, price, currency)
+    if side.upper() == "BUY" and config.STAMP_DUTY_PCT:
+        fees += abs(quantity) * price * config.STAMP_DUTY_PCT
+    return round(fees, 2)
+
+
+def total_cost(side: str, quantity: float, price: float,
+               currency: str = "") -> tuple[float, float]:
+    """(commission, everything else) for one side of a trade."""
+    return (commission(quantity, price, currency),
+            reg_fees(side, quantity, price, currency))
+
+
+def funding_rate(side: str) -> float:
+    """
+    What holding a CFD overnight costs, per year.
+
+    A CFD long is a borrowed position, so it is charged to hold — which a cash
+    account would not be, and which is the cost people most often forget is
+    there. IG adds its admin fee to the benchmark for a long, and takes it off
+    for a short, which at ordinary rates leaves a short paying too.
+    """
+    if side.upper() == "BUY":
+        return config.BENCHMARK_RATE + config.OVERNIGHT_ADMIN_PCT
+    return max(0.0, config.OVERNIGHT_ADMIN_PCT - config.BENCHMARK_RATE)
 
 
 def borrow_rate(ticker: str) -> float:
@@ -692,7 +743,7 @@ def fill(entry_id: int, price: float, by: str,
         qty  = float(entry["quantity"])
         side = entry["side"]
         if cost is None:
-            comm, reg = total_cost(side, qty, price)
+            comm, reg = total_cost(side, qty, price, entry.get("currency", ""))
             actual    = False
         else:
             comm, reg, actual = float(cost), 0.0, True

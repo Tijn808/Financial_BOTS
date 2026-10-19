@@ -718,6 +718,7 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
         account,
         user_id      = user_id,
         ticker       = ticker,
+        currency     = native,
         side         = side,
         quantity     = quantity,
         market_price = market,
@@ -2088,9 +2089,10 @@ async def slash_fill(interaction: discord.Interaction, entry: int,
     # price inside the sanity threshold is invisible afterwards.
     qty = float(req["quantity"])
     if cost is None:
-        comm, reg = paper.total_cost(req["side"], qty, price)
-        cost_label = f"{_usd(comm)}" + (f" + {_usd(reg)} fees" if reg else "") \
-                     + "  _(estimated)_"
+        comm, reg = paper.total_cost(req["side"], qty, price, native)
+        cost_label = (f"{_usd(comm)} commission"
+                      + (f"\n+ {_usd(reg)} conversion" if reg else "")
+                      + "\n_(estimated)_")
     else:
         comm, reg  = float(cost), 0.0
         cost_label = f"{_usd(comm)}  _(from the confirmation)_"
@@ -3342,11 +3344,18 @@ async def slash_status(interaction: discord.Interaction):
     )
     embed.add_field(
         name  = "Costs",
-        value = (f"{config.COMMISSION_PER_SHARE:,.3f}/share commission, min "
-                 f"{_usd(config.COMMISSION_MIN)}, capped at "
-                 f"{config.COMMISSION_MAX_PCT * 100:,.0f}% · "
-                 f"SEC {config.SEC_FEE_PER_MILLION:,.2f}/$1M and FINRA "
-                 f"{config.FINRA_TAF_PER_SHARE:.6f}/share on sells"),
+        value = (f"UK shares {config.COMMISSION_PCT_UK * 100:,.2f}% "
+                 f"(min {_usd(config.COMMISSION_MIN_UK)}) · "
+                 f"US shares {config.COMMISSION_PER_SHARE_US:,.2f}/share "
+                 f"(min ${config.COMMISSION_MIN_US:,.0f})\n"
+                 f"**Conversion {config.FX_FEE_PCT * 100:,.1f}% each way on "
+                 "anything not in "
+                 f"{config.BOOK_CURRENCY}** — far the biggest cost on a US "
+                 "trade\n"
+                 f"Overnight funding about "
+                 f"{paper.funding_rate('BUY') * 100:,.1f}%/yr on a long, "
+                 f"{paper.funding_rate('SELL') * 100:,.1f}%/yr on a short\n"
+                 "_all estimates; the real figure comes off the confirmation_"),
         inline=False,
     )
     embed.add_field(
