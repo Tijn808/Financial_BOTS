@@ -583,6 +583,7 @@ def request(
     trigger: float | None = None,
     trail_pct: float | None = None,
     protects: int | None = None,
+    currency: str = "",
 ) -> dict:
     """
     Put a trade on the queue. Nothing happens to the book yet.
@@ -637,6 +638,13 @@ def request(
             "note":            note[:200],
             "requested_at":    _now(),
             "request_price":   float(request_price) if request_price else None,
+            # What the exchange quotes this in, as the feed reported it. Every
+            # number in the book is in the book's own currency; this is kept so
+            # a price typed off the broker's screen can be read back in the
+            # units it was actually shown in. London quotes in pence, and a
+            # pence price read as pounds is wrong by a hundred.
+            "currency":        currency or "",
+            "native_price":    None,
             "benchmark_price": None,
             "fill_price":      None,
             "filled_at":       None,
@@ -651,9 +659,14 @@ def request(
 
 def fill(entry_id: int, price: float, by: str,
          benchmark_price: float | None = None,
-         cost: float | None = None) -> dict:
+         cost: float | None = None,
+         native_price: float | None = None) -> dict:
     """
     Record what was actually got. This is the moment the book changes.
+
+    `price` is in the book's own currency, converted before it gets here.
+    `native_price` is what was actually typed, in whatever the exchange quotes
+    in, kept only so the fill can be read back in the units it was read off.
 
     `cost` is what the broker actually charged, taken off the confirmation.
     Supply it and the book matches the statement exactly. Left out, the cost is
@@ -707,6 +720,7 @@ def fill(entry_id: int, price: float, by: str,
         entry["reg_fees"]        = reg
         entry["costs_actual"]    = actual
         entry["benchmark_price"] = float(benchmark_price) if benchmark_price else None
+        entry["native_price"]    = float(native_price) if native_price else None
         save(data)
         return dict(entry)
 

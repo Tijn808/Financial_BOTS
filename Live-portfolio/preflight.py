@@ -185,6 +185,25 @@ def main() -> int:
         bad(f"no {config.BENCHMARK_TICKER} quote — the benchmark will be blank "
             "and the fill typo guard cannot run")
 
+    print("\ncurrency")
+    import money
+    note(f"the book is kept in {config.BOOK_CURRENCY}; instrument prices are "
+         "converted at the feed, so cash, limits and returns are all one currency")
+    try:
+        usd = money.rate("USD", config.BOOK_CURRENCY)
+        ok(f"USD/{config.BOOK_CURRENCY} {usd:,.4f}")
+    except money.RateError as e:
+        bad(f"{e} — dollar positions cannot be valued until a rate can be fetched")
+    london = feed.quote_or_none("SHEL.L")
+    if london is None:
+        note("no London quote right now; UK names would need /mark by hand")
+    elif money.normalise(london.currency)[1] != 1.0:
+        ok(f"London prices arrive in {london.currency} and are converted "
+           f"({london.price:,.2f} -> {money.symbol(config.BOOK_CURRENCY)}"
+           f"{london.in_book:,.2f})")
+    else:
+        note(f"London quote came back in {london.currency}, not pence")
+
     print("\nsurviving a restart")
     # Probed rather than assumed: whether the application has the Message
     # Content intent cannot be read from the API directly, but a human message
@@ -218,7 +237,8 @@ def main() -> int:
     note(f"filling: FILLER_USER_ID"
          + (f" + {config.FILLER_ROLE} role" if config.FILLER_ROLE else "")
          + " + server admins")
-    note(f"the shared book starts from ${config.STARTING_CASH:,.0f} — set "
+    note(f"the shared book starts from {money.symbol(config.BOOK_CURRENCY)}"
+         f"{config.STARTING_CASH:,.2f} — set "
          "STARTING_CASH to what the account actually holds, every percentage "
          "is measured against it")
 

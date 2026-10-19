@@ -37,6 +37,7 @@ from dotenv import load_dotenv
 import config
 import feed
 import lessons
+import money
 import paper
 import risk
 import textcmd
@@ -160,7 +161,30 @@ async def _gate(interaction: discord.Interaction, *, need: str = "read") -> bool
 # ── Formatting ────────────────────────────────────────────────────────────────
 
 def _usd(v: float | None) -> str:
-    return "—" if v is None else f"${v:,.2f}"
+    """
+    An amount in the currency the book is kept in.
+
+    Named for what it used to be. Everything reaching here has already been
+    converted by the feed, so this only has to pick the right sign.
+    """
+    return "—" if v is None else f"{money.symbol(config.BOOK_CURRENCY)}{v:,.2f}"
+
+
+def _share(part: float, whole: float) -> str:
+    """How big something is against the book. The whole point is not doing sums."""
+    if not whole:
+        return "—"
+    return f"{part / whole * 100:,.1f}%"
+
+
+def _native(price: float | None, currency: str) -> str:
+    """A price as the exchange actually quotes it, pence and all."""
+    if price is None:
+        return "—"
+    major, per = money.normalise(currency)
+    if per != 1.0:
+        return f"{price:,.2f}p"
+    return f"{money.symbol(major)}{price:,.2f}"
 
 
 def _signed(v: float) -> str:
@@ -513,12 +537,12 @@ class ConfirmRequest(ExpiringView):
     """Nothing reaches the queue until the member who typed it clicks."""
 
     def __init__(self, *, user_id, user_name, ticker, side, quantity,
-                 limit, target, stop, note, request_price):
+                 limit, target, stop, note, request_price, currency=""):
         super().__init__(timeout=config.CONFIRM_TIMEOUT)
         self.kw = dict(
             user_id=user_id, user_name=user_name, ticker=ticker, side=side,
             quantity=quantity, limit=limit, target=target, stop=stop,
-            note=note, request_price=request_price,
+            note=note, request_price=request_price, currency=currency,
         )
         self.user_id = user_id
         self.done    = False
@@ -655,6 +679,15 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
     marks, _ = await _marks_for(set(account.positions()) | {ticker})
     market   = marks.get(ticker)
 
+    # The price as the exchange quotes it, kept beside the converted one so a
+    # London name reads the way it does on the broker's screen. Seeing 3,938p
+    # where the book says £39.38 is how somebody catches a pence mistake.
+    live   = await asyncio.to_thread(feed.quote_or_none, ticker)
+    native = live.currency if live else config.BOOK_CURRENCY
+    raw    = live.price if live else None
+    native_differs = bool(live and money.normalise(native)[0] != config.BOOK_CURRENCY
+                          or (live and money.normalise(native)[1] != 1.0))
+
     decision = risk.check_request(
         account,
         user_id      = user_id,
@@ -675,17 +708,42 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
         ), {}
 
     basis = limit or market
+    value = (basis or 0) * decision.quantity
+
+    # What this is as a share of the book, worked out here so nobody has to do
+    # it in their head. The limits are percentages, so a number of pounds is
+    # not something anyone can judge against them at a glance.
+    equity  = account.equity(marks) or config.STARTING_CASH
+    held    = account.position_size(ticker)
+    after   = held + (decision.quantity if side == "BUY" else -decision.quantity)
+    cash_after = account.cash - value if side == "BUY" else account.cash + value
+
     embed = discord.Embed(
         title = f"Request — {side} {decision.quantity:,.0f} ${ticker}",
         color = COLORS["refused"] if decision.warning else
                 (COLORS["buy"] if side == "BUY" else COLORS["sell"]),
     )
-    embed.add_field(name="At", value=f"limit {limit:,.2f}" if limit else "market", inline=True)
-    embed.add_field(name="Market now", value=_usd(market), inline=True)
-    embed.add_field(name="Approx value", value=_usd((basis or 0) * decision.quantity), inline=True)
-    embed.add_field(name="Book holds",
-                    value=_position_word(account.position_size(ticker)), inline=True)
-    embed.add_field(name="Book cash", value=_usd(account.cash), inline=True)
+    embed.add_field(name="At",
+                    value=(_native(limit, native) if limit else "market"), inline=True)
+    embed.add_field(name="Market now",
+                    value=(f"{_native(raw, native)}\n{_usd(market)}"
+                           if native_differs else _usd(market)), inline=True)
+    embed.add_field(
+        name  = "This trade",
+        value = f"{_usd(value)}\n**{_share(value, equity)}** of the book "
+                f"(cap {config.MAX_ORDER_PCT:.0%})",
+        inline=True)
+    embed.add_field(
+        name  = f"${ticker} after this",
+        value = (f"{_position_word(after)}\n"
+                 f"**{_share(abs(after) * (market or basis or 0), equity)}** of the "
+                 f"book (cap {config.MAX_POSITION_PCT:.0%})"),
+        inline=True)
+    embed.add_field(
+        name  = "Cash after this",
+        value = f"{_usd(cash_after)}\n{_share(cash_after, equity)} of the book",
+        inline=True)
+    embed.add_field(name="Book", value=_usd(equity), inline=True)
     if target or stop:
         plan = []
         if target:
@@ -703,7 +761,7 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
 
     return decision, embed, dict(
         ticker=ticker, side=side, quantity=decision.quantity, limit=limit,
-        target=target, stop=stop, request_price=market,
+        target=target, stop=stop, request_price=market, currency=native,
     )
 
 
@@ -1498,6 +1556,63 @@ async def on_command_error(interaction: discord.Interaction, error) -> None:
 
 # ── Requesting ────────────────────────────────────────────────────────────────
 
+async def _size_autocomplete(interaction: discord.Interaction, current: str):
+    """
+    What a quantity is worth, while it is being typed.
+
+    The limits are percentages of the book, so a number of shares tells
+    somebody nothing about whether it is allowed until they have done two sums
+    with a price they do not have in front of them. This does both, against
+    the ticker already filled in on the same command.
+
+    Autocomplete answers per keystroke, so it leans on the quote cache and
+    never fetches for an empty box.
+    """
+    try:
+        typed = "".join(c for c in (current or "") if c.isdigit())
+        if not typed:
+            return []
+        quantity = int(typed)
+        if quantity <= 0:
+            return []
+
+        ticker = (interaction.namespace.ticker or "").upper().strip().lstrip("$")
+        if not ticker:
+            return [app_commands.Choice(name=f"{quantity:,} shares", value=quantity)]
+
+        got = await asyncio.to_thread(feed.quote_or_none, ticker)
+        if got is None:
+            return [app_commands.Choice(
+                name=f"{quantity:,} shares · no price for {ticker}", value=quantity)]
+
+        account = await asyncio.to_thread(paper.Book)
+        equity  = account.equity() or config.STARTING_CASH
+        value   = got.in_book * quantity
+        share   = value / equity * 100 if equity else 0.0
+
+        over = ""
+        if share > config.MAX_ORDER_PCT * 100:
+            over = f" · over the {config.MAX_ORDER_PCT:.0%} cap"
+
+        shown = [app_commands.Choice(
+            name  = _clip(f"{quantity:,} {ticker} ≈ {_usd(value)} · "
+                          f"{share:.1f}% of the book{over}", 100),
+            value = quantity)]
+
+        # What the cap is worth in shares, so the right number is one click
+        # away rather than a calculation.
+        room = int((equity * config.MAX_ORDER_PCT) // got.in_book)
+        if room > 0 and room != quantity:
+            shown.append(app_commands.Choice(
+                name  = _clip(f"{room:,} {ticker} ≈ {_usd(room * got.in_book)} · "
+                              f"the {config.MAX_ORDER_PCT:.0%} cap exactly", 100),
+                value = room))
+        return shown[:25]
+    except Exception:
+        return []     # autocomplete must never be the thing that breaks a command
+
+
+
 @client.tree.command(name="buy", description="Request a buy — no price, she fills it")
 @app_commands.describe(
     ticker="Ticker symbol, e.g. AAPL",
@@ -1507,6 +1622,7 @@ async def on_command_error(interaction: discord.Interaction, error) -> None:
     stop="Optional — where you intend to cut. /review checks it.",
     note="Optional — why. Worth filling in; /review reads it back.",
 )
+@app_commands.autocomplete(quantity=_size_autocomplete)
 async def slash_buy(interaction: discord.Interaction, ticker: str, quantity: int,
                     limit: float | None = None, target: float | None = None,
                     stop: float | None = None, note: str = ""):
@@ -1525,7 +1641,7 @@ async def slash_buy(interaction: discord.Interaction, ticker: str, quantity: int
     stop="Optional — where you intend to cut (for a short)",
     note="Optional — why",
 )
-@app_commands.autocomplete(ticker=_held_autocomplete)
+@app_commands.autocomplete(ticker=_held_autocomplete, quantity=_size_autocomplete)
 async def slash_sell(interaction: discord.Interaction, ticker: str, quantity: int,
                      limit: float | None = None, target: float | None = None,
                      stop: float | None = None, note: str = ""):
@@ -1840,6 +1956,26 @@ async def slash_fill(interaction: discord.Interaction, entry: int,
     marks, _ = await _marks_for([req["ticker"]])
     market   = marks.get(req["ticker"])
 
+    # She reads the price off IG, which shows a London share in pence. The
+    # book is in pounds. Converting here, against the currency recorded when
+    # the request was made, is the only thing standing between "3938" and a
+    # position booked at a hundred times what it cost.
+    native   = req.get("currency") or config.BOOK_CURRENCY
+    typed    = float(price)
+    try:
+        price = money.to_book(typed, native)
+    except money.RateError as e:
+        await interaction.followup.send(
+            embed=discord.Embed(
+                title       = "No exchange rate",
+                description = (f"{e}. The fill cannot be converted into "
+                               f"{config.BOOK_CURRENCY}, and booking it at the "
+                               "wrong rate is worse than booking it late. Try "
+                               "again shortly."),
+                color       = COLORS["danger"]),
+            ephemeral=True)
+        return
+
     decision = risk.check_fill(req, price, market)
     if not decision.ok:
         await interaction.followup.send(
@@ -1863,12 +1999,20 @@ async def slash_fill(interaction: discord.Interaction, entry: int,
     else:
         comm, reg  = float(cost), 0.0
         cost_label = f"{_usd(comm)}  _(from the confirmation)_"
+    converted = abs(price - typed) > 1e-9
     preview   = discord.Embed(
         title = f"Fill #{entry}? {req['side']} {qty:,.0f} ${req['ticker']} "
-                f"@ {price:,.2f}",
+                f"@ {_native(typed, native)}",
         color = COLORS["refused"] if decision.warning else COLORS["queue"],
     )
     preview.add_field(name="For", value=req["user_name"], inline=True)
+    if converted:
+        # Shown explicitly, because a silent hundredfold conversion is exactly
+        # as dangerous as a silent failure to make one.
+        preview.add_field(
+            name  = "Converted",
+            value = f"{_native(typed, native)} → {_usd(price)} per share",
+            inline=True)
     preview.add_field(name="Value", value=_usd(qty * price), inline=True)
     preview.add_field(name="Costs", value=cost_label, inline=True)
     preview.add_field(name="Market now", value=_usd(market), inline=True)
@@ -1890,7 +2034,8 @@ async def slash_fill(interaction: discord.Interaction, entry: int,
 
     async def commit(inner: discord.Interaction):
         filled  = await asyncio.to_thread(
-            paper.fill, entry, price, inner.user.display_name, benchmark, cost
+            paper.fill, entry, price, inner.user.display_name, benchmark, cost,
+            typed if converted else None
         )
         account  = await asyncio.to_thread(paper.Book)
         marks, _ = await _marks_for(set(account.positions()))

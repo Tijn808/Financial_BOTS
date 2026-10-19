@@ -41,6 +41,7 @@ if str(_root) not in sys.path:
     sys.path.insert(0, str(_root))
 
 import config
+import money
 
 load_dotenv()
 
@@ -48,14 +49,22 @@ _ET = ZoneInfo("America/New_York")
 
 FINNHUB_KEY  = os.environ.get("FINNHUB_API_KEY", "").strip()
 _FINNHUB_URL = "https://finnhub.io/api/v1/quote"
+_YAHOO_URL   = "https://query1.finance.yahoo.com/v8/finance/chart"
+_YAHOO_AGENT = "Mozilla/5.0"
 
 
 @dataclass(slots=True)
 class Quote:
-    ticker: str
-    price:  float
-    source: str
-    ts:     float = 0.0    # when the price was struck, if the source says
+    ticker:   str
+    price:    float
+    source:   str
+    ts:       float = 0.0  # when the price was struck, if the source says
+    currency: str  = ""    # what the price is denominated in, as the source says
+
+    @property
+    def in_book(self) -> float:
+        """The price converted into the currency the book is kept in."""
+        return money.to_book(self.price, self.currency or config.BOOK_CURRENCY)
 
     @property
     def age(self) -> float:
@@ -140,7 +149,7 @@ def _finnhub(ticker: str) -> Quote | None:
     price = data.get("c")
     if not price or price <= 0:
         return None
-    return Quote(ticker, float(price), "finnhub", float(data.get("t") or 0))
+    return Quote(ticker, float(price), "finnhub", float(data.get("t") or 0), "USD")
 
 
 def _finviz(ticker: str) -> Quote | None:
@@ -158,7 +167,41 @@ def _finviz(ticker: str) -> Quote | None:
         return None
     if not price or price <= 0:
         return None
-    return Quote(ticker, float(price), "finviz")
+    return Quote(ticker, float(price), "finviz", 0.0, "USD")
+
+
+def _yahoo(ticker: str) -> Quote | None:
+    """
+    Yahoo's chart endpoint. Unofficial, free, no key, and the only source here
+    that covers the London listings this book needs.
+
+    It is also the only one that states the currency, which matters more than
+    it sounds: London quotes in pence, and Yahoo says so by returning "GBp"
+    rather than "GBP". Taking that at face value instead of inferring it from
+    the .L suffix means an instrument that moves to pounds, or a listing that
+    never quoted in pence, prices correctly without a special case.
+    """
+    try:
+        r = requests.get(
+            f"{_YAHOO_URL}/{ticker}",
+            params  = {"interval": "1d", "range": "1d"},
+            headers = {"User-Agent": _YAHOO_AGENT},
+            timeout = 8,
+        )
+    except requests.RequestException:
+        return None
+    if r.status_code != 200:
+        return None
+    try:
+        meta  = r.json()["chart"]["result"][0]["meta"]
+        price = meta.get("regularMarketPrice")
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+    if not price or float(price) <= 0:
+        return None
+    return Quote(ticker, float(price), "yahoo",
+                 float(meta.get("regularMarketTime") or 0),
+                 meta.get("currency") or "")
 
 
 # ── Public API ────────────────────────────────────────────────────────────────
@@ -172,7 +215,12 @@ def quote(ticker: str, max_age: float | None = None) -> Quote:
     if cached is not None:
         return cached
 
-    for source in (_finnhub, _finviz):
+    # Finnhub is real-time on US names and rate-limited, so it goes first and
+    # is not asked about listings it is known not to carry. Yahoo covers the
+    # rest and states its own currency.
+    order = ((_yahoo, _finnhub, _finviz) if "." in ticker
+             else (_finnhub, _yahoo, _finviz))
+    for source in order:
         got = source(ticker)
         if got is not None:
             _cache_put(got)
@@ -192,6 +240,22 @@ def quote_or_none(ticker: str) -> Quote | None:
         return None
 
 
+def quotes(tickers) -> dict[str, Quote]:
+    """Full quotes, currency included, for a set of tickers."""
+    wanted = sorted({t.upper().strip().lstrip("$") for t in tickers if t})
+    if not wanted:
+        return {}
+    out: dict[str, Quote] = {}
+    if len(wanted) == 1:
+        got = quote_or_none(wanted[0])
+        return {wanted[0]: got} if got else {}
+    with ThreadPoolExecutor(max_workers=min(8, len(wanted))) as pool:
+        for ticker, got in zip(wanted, pool.map(quote_or_none, wanted)):
+            if got:
+                out[ticker] = got
+    return out
+
+
 def marks(tickers) -> dict[str, float]:
     """
     Prices for a set of tickers, skipping any that cannot be priced.
@@ -206,22 +270,17 @@ def marks(tickers) -> dict[str, float]:
     wanted = sorted({t.upper().strip().lstrip("$") for t in tickers if t})
     if not wanted:
         return {}
-    if len(wanted) == 1:
-        got = quote_or_none(wanted[0])
-        return {wanted[0]: got.price} if got else {}
-
-    out: dict[str, float] = {}
-    with ThreadPoolExecutor(max_workers=min(8, len(wanted))) as pool:
-        for ticker, got in zip(wanted, pool.map(quote_or_none, wanted)):
-            if got:
-                out[ticker] = got.price
-    return out
+    # Converted here rather than at every call site. Everything downstream of
+    # this — cash, exposure, limits, the standings — is in one currency, and
+    # the conversion is the one place that knows it was ever in another.
+    return {t: q.in_book for t, q in quotes(wanted).items()}
 
 
 def describe() -> str:
     """One line for /status."""
-    return ("Finnhub, falling back to Finviz" if FINNHUB_KEY
-            else "Finviz only — no FINNHUB_API_KEY set")
+    where = ("Finnhub for US names, Yahoo for London" if FINNHUB_KEY
+             else "Yahoo only — no FINNHUB_API_KEY set")
+    return f"{where} · {money.describe()}"
 
 
 # ── Check ─────────────────────────────────────────────────────────────────────

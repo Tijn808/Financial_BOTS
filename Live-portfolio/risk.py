@@ -18,6 +18,7 @@ raising, because not every outcome is a yes or a no.
 from dataclasses import dataclass
 
 import config
+import money
 import paper
 
 
@@ -28,6 +29,11 @@ class Decision:
     quantity:   float = 0.0   # the size actually approved, which may be smaller
     note:       str = ""      # set when the request was altered rather than refused
     warning:    str = ""      # allowed, but worth reading twice
+
+
+def _money(value: float) -> str:
+    """An amount in whatever the book is actually denominated in."""
+    return f"{money.symbol(config.BOOK_CURRENCY)}{value:,.2f}"
 
 
 def check_request(
@@ -75,7 +81,7 @@ def check_request(
         return Decision(
             False,
             f"**${ticker}** is around {basis:,.4f} — below the "
-            f"{config.MIN_PRICE_USD:,.2f} floor this book trades.",
+            f"{_money(config.MIN_PRICE_USD)} floor this book trades.",
         )
 
     # A target or stop on the wrong side of the entry is never intentional.
@@ -136,8 +142,9 @@ def check_request(
     if not reducing and notional > config.MAX_ORDER_USD:
         return Decision(
             False,
-            f"That is about {notional:,.0f} USD — over the "
-            f"{config.MAX_ORDER_USD:,.0f} per-trade limit.",
+            f"That is about {_money(notional)} — over the "
+            f"{_money(config.MAX_ORDER_USD)} per-trade limit "
+            f"({config.MAX_ORDER_PCT:.0%} of the book).",
         )
 
     # Cash, counting what the queue has already promised away.
@@ -157,7 +164,7 @@ def check_request(
                                "fills or is cancelled.")
             return Decision(
                 False,
-                f"That costs about {notional + fee:,.2f} USD with commission. "
+                f"That costs about {_money(notional + fee)} with commission. "
                 f"{detail}{suggestion}",
             )
 
@@ -170,8 +177,8 @@ def check_request(
                        if already else "")
         return Decision(
             False,
-            f"That would leave about {resulting:,.2f} USD in **${ticker}**"
-            f"{queued_note}, over the {config.MAX_POSITION_USD:,.2f} per-ticker "
+            f"That would leave about {_money(resulting)} in **${ticker}**"
+            f"{queued_note}, over the {_money(config.MAX_POSITION_USD)} per-ticker "
             "limit.",
         )
 
@@ -185,10 +192,10 @@ def check_request(
         if gross > config.MAX_GROSS_EXPOSURE_USD:
             return Decision(
                 False,
-                f"That would put the book's exposure at about {gross:,.2f} USD "
+                f"That would put the book's exposure at about {_money(gross)} "
                 + (f"(including {spoken_for:,.2f} still on the queue) "
                    if spoken_for else "")
-                + f"— over the {config.MAX_GROSS_EXPOSURE_USD:,.2f} ceiling. "
+                + f"— over the {_money(config.MAX_GROSS_EXPOSURE_USD)} ceiling. "
                 "Close something, or wait for the queue to clear.",
             )
 

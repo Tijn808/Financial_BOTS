@@ -5,7 +5,7 @@
 # is measured against it: the book's total return, the benchmark comparison and
 # the records are all relative to this number. Get it wrong and nothing else is
 # wrong exactly, but every percentage is.
-STARTING_CASH = 8_484.06
+STARTING_CASH = 10_002_650.64    # IG demo account Z67VDV, GBP
 
 # What the standings are measured against. A return means little on its own —
 # up 5% is a bad quarter if the index did 12% — so every book is reported
@@ -278,3 +278,14 @@ RECOVER_SCAN_LIMIT = 400
 # present. One page is the ordinary case; this is a bound against a channel
 # that has run for months unattended, not an expected cost.
 RECOVER_MAX_PAGES = 10
+
+# ── Currency ──────────────────────────────────────────────────────────────────
+# What the account is actually denominated in. Every cash figure, limit and
+# return is in this, whatever currency the instrument itself trades in.
+BOOK_CURRENCY = "GBP"
+
+# An exchange rate is a price and goes stale. Cached this long, then refetched.
+# Short enough that a day's move does not sit in the book unnoticed, long
+# enough that the free rate sources are not hammered.
+FX_MAX_AGE_SECONDS = 900
+FX_TIMEOUT_SECONDS = 8
