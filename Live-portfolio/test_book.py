@@ -1378,9 +1378,9 @@ def test_queue_is_counted(tmp: Path) -> None:
         ask(1, "SAME", "BUY", per * 0.7, 100.0, name="Alice")
         d = ask_for(2, "SAME", per * 0.7)
         check("a second request in the same name sees the first",
-              not d.ok and "per-ticker" in d.reason, d.reason)
+              d.oversized and "single name" in d.warning, d.warning[:100])
         check("and says the queue is why",
-              "on the queue" in d.reason, d.reason)
+              "on the queue" in d.warning, d.warning[:160])
 
         # A pending sell is not credited back as cash.
         fresh_book(tmp); roomy()
@@ -1446,9 +1446,29 @@ def test_check_request(tmp: Path) -> None:
         return risk.check_request(paper.Book(), user_id=user_id,
                                   **{**base, **kw})
 
+    # 10,000 at 100 is 1,000,000 against a 100,000 book: past every size mark
+    # and also past the cash, so this one is refused on the cash. Size alone is
+    # checked below, where the money is not the binding constraint.
     d = decide(quantity=10_000)
-    check("over the per-trade cap is refused",
-          not d.ok and "per-trade limit" in d.reason, d.reason)
+    check("a trade the book cannot pay for is still refused",
+          not d.ok and "The book holds" in d.reason, d.reason)
+
+    original_order = config.MAX_ORDER_USD
+    config.MAX_ORDER_USD = 500.0
+    try:
+        d = decide(quantity=10)          # 1,000, affordable, past the mark
+        check("past the per-trade mark is allowed but flagged",
+              d.ok and d.oversized, f"ok={d.ok} oversized={d.oversized}")
+        check("and the warning says what share of the book it is",
+              "of the whole book" in d.warning, d.warning[:100])
+        check("and invites them to go ahead if they meant it",
+              "meant it" in d.warning, d.warning[:160])
+
+        d = decide(quantity=1)           # 100, well under
+        check("an ordinary trade is not flagged",
+              d.ok and not d.oversized and not d.warning, d.warning[:80])
+    finally:
+        config.MAX_ORDER_USD = original_order
 
     d = decide(market_price=0.01)
     check("a sub-floor price is refused", not d.ok and "floor" in d.reason, d.reason)
@@ -1510,8 +1530,13 @@ def test_check_request(tmp: Path) -> None:
     near = int(config.MAX_POSITION_USD / 100.0) - 5
     trade(23, "LLL", "BUY", near, 100.0)
     d = decide(user_id=23, quantity=20)
-    check("the per-ticker ceiling uses the resulting position",
-          not d.ok and "per-ticker limit" in d.reason, d.reason)
+    # Size is a judgment rather than an impossibility, so it is said loudly and
+    # left to the person. What must hold is that it is noticed at all, and that
+    # it is flagged as a size matter rather than buried with everything else
+    # worth reading — the button is renamed off that distinction.
+    check("the per-ticker mark is measured on the resulting position",
+          d.ok and d.oversized and "single name" in d.warning,
+          f"ok={d.ok} oversized={d.oversized} {d.warning[:80]}")
 
     config.ALLOW_SHORTS = True
     try:

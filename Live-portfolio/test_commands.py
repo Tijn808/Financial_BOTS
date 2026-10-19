@@ -653,6 +653,54 @@ def test_lifecycle(tmp: Path) -> None:
     check("/remove with an id drops that one", "Removed entry" in i.text(), i.text())
 
 
+def test_an_unusually_large_trade(tmp: Path) -> None:
+    """
+    Size is a judgment, not an impossibility. An outsized trade is allowed,
+    but it must be impossible to wave through without reading the number,
+    because the thing this is really catching is an extra zero.
+    """
+    print("\nan unusually large trade")
+    install(tmp)
+    original = config.MAX_ORDER_USD
+    config.MAX_ORDER_USD = 500.0
+    try:
+        i = run("buy", StubInteraction(), ticker="AAPL", quantity=10)
+        said = i.text()
+        check("an outsized trade is still offered", bool(i.views),
+              "no confirmation was shown")
+        check("and it is flagged as outsized",
+              "of the whole book" in said, said[:200])
+        check("and says they may go ahead if they meant it",
+              "meant it" in said, said[:240])
+
+        labels = [c.label for c in i.views[-1].children]
+        check("the button names the amount, so it cannot be clicked blindly",
+              any("Yes," in (l or "") and "AAPL" in (l or "") for l in labels),
+              str(labels))
+        check("and the amount on it is the real one",
+              any("3,450" in (l or "") for l in labels), str(labels))
+
+        # It is a warning, not a block: clicking through actually queues it.
+        press(i, next(l for l in labels if (l or "").startswith("Yes,")))
+        check("clicking through queues it", len(paper.pending()) == 1,
+              str(paper.pending()))
+    finally:
+        config.MAX_ORDER_USD = original
+
+
+def test_an_ordinary_trade_is_quiet(tmp: Path) -> None:
+    print("\nan ordinary trade")
+    install(tmp)
+    i = run("buy", StubInteraction(), ticker="AAPL", quantity=10)
+    said   = i.text()
+    labels = [c.label for c in i.views[-1].children]
+    check("a normal trade says nothing about caps",
+          "cap" not in said.lower(), said[:200])
+    check("and the button stays plain", "Request it" in labels, str(labels))
+    check("but the share of the book is still shown",
+          "of the book" in said, said[:200])
+
+
 def test_shorting_through_commands(tmp: Path) -> None:
     print("\nshorting through the commands")
     install(tmp)
@@ -1486,6 +1534,8 @@ if __name__ == "__main__":
         test_request_and_fill(root)
         test_cancel_and_reject(root)
         test_lifecycle(root)
+        test_an_unusually_large_trade(root)
+        test_an_ordinary_trade_is_quiet(root)
         test_shorting_through_commands(root)
         test_review_command(root)
         test_admin_and_channel(root)

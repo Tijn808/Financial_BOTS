@@ -29,6 +29,16 @@ class Decision:
     quantity:   float = 0.0   # the size actually approved, which may be smaller
     note:       str = ""      # set when the request was altered rather than refused
     warning:    str = ""      # allowed, but worth reading twice
+    # Past one of the size marks. Distinct from `warning`, which covers other
+    # things worth reading too: only this one changes what the button says,
+    # because only this one is the fat-finger case.
+    oversized:  bool = False
+
+
+def _share_of_book(value: float) -> str:
+    """A size as a share of the book, which is the only scale that means much."""
+    base = config.STARTING_CASH or 1.0
+    return f"{value / base * 100:,.1f}%"
 
 
 def _money(value: float) -> str:
@@ -104,8 +114,9 @@ def check_request(
                 "immediately. Stops go the other way.",
             )
 
-    note     = ""
-    warning  = ""
+    note      = ""
+    oversized = False
+    warnings: list[str] = []
     position = account.position_size(ticker) + queued["tickers"].get(ticker, 0.0)
 
     if side == "SELL" and quantity > position:
@@ -121,7 +132,7 @@ def check_request(
         else:
             opening = quantity - max(position, 0.0)
             rate    = paper.borrow_rate(ticker)
-            warning = (
+            warnings.append(
                 (f"This goes beyond your position and opens a short of "
                  f"{opening:,.0f} **${ticker}**."
                  if position > 0 else
@@ -139,12 +150,16 @@ def check_request(
     reducing = quantity <= abs(position) and (
         (side == "SELL" and position > 0) or (side == "BUY" and position < 0)
     )
+    # Size is a judgment, not an impossibility, so it is said loudly and left
+    # to the person. The job this does is catching an extra zero, and somebody
+    # who meant it should not have to fight the bot to place it.
     if not reducing and notional > config.MAX_ORDER_USD:
-        return Decision(
-            False,
-            f"That is about {_money(notional)} — over the "
-            f"{_money(config.MAX_ORDER_USD)} per-trade limit "
-            f"({config.MAX_ORDER_PCT:.0%} of the book).",
+        oversized = True
+        warnings.append(
+            f"**This is {_share_of_book(notional)} of the whole book** "
+            f"({_money(notional)}), past the {config.MAX_ORDER_PCT:.0%} mark "
+            "a single trade is normally kept under. If you meant it, go ahead. "
+            "If there is an extra zero in it, this is where you notice."
         )
 
     # Cash, counting what the queue has already promised away.
@@ -172,14 +187,14 @@ def check_request(
     after     = position + delta
     resulting = abs(after) * basis
     if resulting > config.MAX_POSITION_USD:
+        oversized = True
         already = queued["tickers"].get(ticker, 0.0)
-        queued_note = (f" ({already:+,.0f} of that is already on the queue)"
+        queued_note = (f", {already:+,.0f} of it already on the queue"
                        if already else "")
-        return Decision(
-            False,
-            f"That would leave about {_money(resulting)} in **${ticker}**"
-            f"{queued_note}, over the {_money(config.MAX_POSITION_USD)} per-ticker "
-            "limit.",
+        warnings.append(
+            f"That leaves **{_share_of_book(resulting)} of the book in a single "
+            f"name** ({_money(resulting)} of **${ticker}**{queued_note}), past "
+            f"the {config.MAX_POSITION_PCT:.0%} mark."
         )
 
     # Total size, checked only when the trade increases exposure — closing
@@ -190,13 +205,13 @@ def check_request(
                  + abs(after) * basis)
         gross += spoken_for
         if gross > config.MAX_GROSS_EXPOSURE_USD:
-            return Decision(
-                False,
-                f"That would put the book's exposure at about {_money(gross)} "
-                + (f"(including {spoken_for:,.2f} still on the queue) "
+            oversized = True
+            warnings.append(
+                f"The book would be **{_share_of_book(gross)} invested** "
+                f"({_money(gross)}"
+                + (f", including {_money(spoken_for)} still on the queue"
                    if spoken_for else "")
-                + f"— over the {_money(config.MAX_GROSS_EXPOSURE_USD)} ceiling. "
-                "Close something, or wait for the queue to clear.",
+                + f"), past the {config.MAX_GROSS_EXPOSURE_PCT:.0%} mark."
             )
 
     if paper.is_duplicate(user_id, ticker, side, quantity,
@@ -223,7 +238,8 @@ def check_request(
             f"{recent} requests went in this minute. Throttled — try again shortly.",
         )
 
-    return Decision(True, quantity=quantity, note=note, warning=warning)
+    return Decision(True, quantity=quantity, note=note,
+                    warning="\n\n".join(warnings), oversized=oversized)
 
 
 def check_fill(entry: dict, price: float, market_price: float | None) -> Decision:

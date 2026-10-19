@@ -108,6 +108,11 @@ MAX_POSITION_PCT = 0.30
 # being the natural cap.
 MAX_GROSS_EXPOSURE_PCT = 1.50
 
+# How close to a limit a trade has to get before the limit is worth mentioning.
+# A cap printed beside every request is a number that is always there and never
+# means anything, which is how people learn to skip the one time it does.
+CAP_NOTICE_FRACTION = 0.5
+
 MAX_ORDER_USD          = round(STARTING_CASH * MAX_ORDER_PCT, 2)
 MAX_POSITION_USD       = round(STARTING_CASH * MAX_POSITION_PCT, 2)
 MAX_GROSS_EXPOSURE_USD = round(STARTING_CASH * MAX_GROSS_EXPOSURE_PCT, 2)

@@ -177,6 +177,26 @@ def _share(part: float, whole: float) -> str:
     return f"{part / whole * 100:,.1f}%"
 
 
+def _cap_note(part: float, whole: float, cap_pct: float) -> str:
+    """
+    The limit, mentioned only when it is anywhere near being reached.
+
+    Printing it on every request does not inform anybody. On a book this size
+    an ordinary trade is a fraction of a percent, so a cap shown beside it is
+    a number that is always there and never means anything — which is exactly
+    how people learn to skip the one time it does.
+    """
+    if not whole:
+        return ""
+    share = part / whole * 100
+    limit = cap_pct * 100
+    if share > limit:
+        return f" · **over the {limit:,.0f}% cap**"
+    if share >= limit * config.CAP_NOTICE_FRACTION:
+        return f" · {limit:,.0f}% cap"
+    return ""
+
+
 def _native(price: float | None, currency: str) -> str:
     """A price as the exchange actually quotes it, pence and all."""
     if price is None:
@@ -537,8 +557,14 @@ class ConfirmRequest(ExpiringView):
     """Nothing reaches the queue until the member who typed it clicks."""
 
     def __init__(self, *, user_id, user_name, ticker, side, quantity,
-                 limit, target, stop, note, request_price, currency=""):
+                 limit, target, stop, note, request_price, currency="",
+                 confirm_label=""):
         super().__init__(timeout=config.CONFIRM_TIMEOUT)
+        # An unusually large trade is allowed, but it should not be possible to
+        # wave through without reading the number. Putting the amount on the
+        # button itself is the one place it cannot be skipped.
+        if confirm_label:
+            self.confirm.label = _clip(confirm_label, 80)
         self.kw = dict(
             user_id=user_id, user_name=user_name, ticker=ticker, side=side,
             quantity=quantity, limit=limit, target=target, stop=stop,
@@ -730,14 +756,15 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
                            if native_differs else _usd(market)), inline=True)
     embed.add_field(
         name  = "This trade",
-        value = f"{_usd(value)}\n**{_share(value, equity)}** of the book "
-                f"(cap {config.MAX_ORDER_PCT:.0%})",
+        value = f"{_usd(value)}\n**{_share(value, equity)}** of the book"
+                + _cap_note(value, equity, config.MAX_ORDER_PCT),
         inline=True)
     embed.add_field(
         name  = f"${ticker} after this",
         value = (f"{_position_word(after)}\n"
-                 f"**{_share(abs(after) * (market or basis or 0), equity)}** of the "
-                 f"book (cap {config.MAX_POSITION_PCT:.0%})"),
+                 f"**{_share(abs(after) * (market or basis or 0), equity)}** of the book"
+                 + _cap_note(abs(after) * (market or basis or 0), equity,
+                             config.MAX_POSITION_PCT)),
         inline=True)
     embed.add_field(
         name  = "Cash after this",
@@ -762,6 +789,8 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
     return decision, embed, dict(
         ticker=ticker, side=side, quantity=decision.quantity, limit=limit,
         target=target, stop=stop, request_price=market, currency=native,
+        confirm_label=(f"Yes, {side.lower()} {_usd(value)} of {ticker}"
+                       if decision.oversized else ""),
     )
 
 
@@ -1096,6 +1125,7 @@ class PaperBot(discord.Client):
         note = f"{note} (typed {stamp}, queued on restart)".strip()
 
         try:
+            kw = {k: v for k, v in kw.items() if k != "confirm_label"}
             entry = await asyncio.to_thread(
                 paper.request, user_id=message.author.id,
                 user_name=message.author.display_name, note=note, **kw)
@@ -1590,9 +1620,7 @@ async def _size_autocomplete(interaction: discord.Interaction, current: str):
         value   = got.in_book * quantity
         share   = value / equity * 100 if equity else 0.0
 
-        over = ""
-        if share > config.MAX_ORDER_PCT * 100:
-            over = f" · over the {config.MAX_ORDER_PCT:.0%} cap"
+        over = _cap_note(value, equity, config.MAX_ORDER_PCT).replace("**", "")
 
         shown = [app_commands.Choice(
             name  = _clip(f"{quantity:,} {ticker} ≈ {_usd(value)} · "
