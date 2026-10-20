@@ -736,6 +736,84 @@ def test_the_confirmation_says_what_each_number_is() -> None:
             T._standard_book_size()
 
 
+def test_a_price_typed_in_pounds_is_caught_and_named() -> None:
+    """
+    The mistake everyone makes once and some people make until they give up.
+    FISN trades at 290 points and somebody types 2.90, which the book reads
+    as under three cents. Nothing downstream could describe that: the size
+    check reported the stock itself as "around 3 pts, below the £0.10 floor",
+    which mentions neither the limit nor the mistake.
+    """
+    import test_commands as T
+    import feed, paper
+
+    with tempfile.TemporaryDirectory() as tmp:
+        T.install(Path(tmp))
+        config.SPREAD_BET = True
+        config.ALLOW_SHORTS = True
+        fixed_rate(0.7502)
+        feed.quote_or_none = lambda t: feed.Quote("FISN", 2.90, "stub", 0.0, "USD")
+        feed.marks = lambda ts: {t.upper(): 2.90 for t in ts}
+        base = dict(ticker="FISN", note="x", size=5.0, unit="percent",
+                    target=250.0, stop=320.0, horizon="swing", portion=100.0)
+        try:
+            i = T.run("sell", T.StubInteraction(1, "A"), **{**base, "limit": 2.90})
+            said = i.text()
+            check("it names the box that is wrong", "`limit`" in said, said[:200])
+            check("it says what the thing is actually trading at",
+                  "**290** points" in said, said[:200])
+            check("it says what they typed", "**2.90**" in said, said[:200])
+            check("and what they almost certainly meant",
+                  "**290**. Prices go in whole points" in said, said[:300])
+            check("nothing is queued from it", paper.pending() == [])
+
+            # Every price box, not just the limit.
+            for field in ("stop", "target"):
+                i = T.run("sell", T.StubInteraction(1, "A"),
+                          **{**base, field: 3.20})
+                if f"`{field}`" not in i.text():
+                    check("every price box is checked, not just the limit",
+                          False, f"{field}: {i.text()[:120]}")
+                    break
+            else:
+                check("every price box is checked, not just the limit", True)
+
+            # And a price that is merely far away is still allowed.
+            i = T.run("sell", T.StubInteraction(1, "A"),
+                      **{**base, "target": 100.0})
+            check("a wide but sane target is left alone",
+                  "pounds rather than points" not in i.text(), i.text()[:160])
+
+            i = T.run("sell", T.StubInteraction(1, "A"), **{**base, "limit": 290.0})
+            check("and the right units go straight through",
+                  bool(i.views), i.text()[:160])
+        finally:
+            config.SPREAD_BET = False
+            T._standard_book_size()
+
+
+def test_the_same_catch_on_a_london_name() -> None:
+    """There a point is a penny, so the numbers differ but the trap is one."""
+    import test_commands as T
+    import feed
+
+    with tempfile.TemporaryDirectory() as tmp:
+        T.install(Path(tmp))
+        config.SPREAD_BET = True
+        fixed_rate(0.7502)
+        feed.quote_or_none = lambda t: feed.Quote("BP.L", 614.1, "stub", 0.0, "GBp")
+        feed.marks = lambda ts: {t.upper(): 6.141 for t in ts}
+        try:
+            i = T.run("buy", T.StubInteraction(1, "A"), ticker="BP.L", note="x",
+                      size=5.0, unit="percent", target=700.0, stop=580.0,
+                      horizon="swing", portion=100.0, limit=6.15)
+            check("pounds for pence is caught the same way",
+                  "**615**" in i.text(), i.text()[:260])
+        finally:
+            config.SPREAD_BET = False
+            T._standard_book_size()
+
+
 # ── Run ───────────────────────────────────────────────────────────────────────
 
 def main() -> None:
@@ -780,6 +858,8 @@ def main() -> None:
     print("\nWhat people read while placing a trade")
     test_a_refusal_answers_in_the_numbers_that_were_typed()
     test_the_confirmation_says_what_each_number_is()
+    test_a_price_typed_in_pounds_is_caught_and_named()
+    test_the_same_catch_on_a_london_name()
 
     print("\nThrough a real fill")
     test_a_pence_fill_is_not_booked_a_hundred_times_over()

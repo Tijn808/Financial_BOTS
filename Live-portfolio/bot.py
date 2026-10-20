@@ -742,6 +742,38 @@ class ConfirmAction(ExpiringView):
         self.stop()
 
 
+def _check_price_units(market_points: float | None,
+                       **typed: float | None) -> str:
+    """
+    Catch a price typed in pounds when the box wanted points.
+
+    This is the mistake everyone makes once and some people make until they
+    give up. FISN trades at 290 points and somebody types 2.90, which the
+    book reads as under three cents. Nothing downstream can describe that
+    usefully: the size check reported the stock itself as "around 3 pts,
+    below the £0.10 floor", which mentions neither the limit nor the mistake.
+
+    A real price is never a twentieth or twenty times the market, so anything
+    out that far is this error rather than an opinion.
+    """
+    # Only when prices are typed in points at all. Without spread betting
+    # they are typed in the instrument's own units and there is no trap.
+    if not config.SPREAD_BET or not market_points or market_points <= 0:
+        return ""
+    for name, value in typed.items():
+        if not value or value <= 0:
+            continue
+        if value * 20 < market_points or value > market_points * 20:
+            likely = value * 100 if value * 20 < market_points else value / 100
+            return (f"That `{name}` looks like pounds rather than points.\n\n"
+                    f"It is trading at **{market_points:,.0f}** points. You "
+                    f"typed **{value:,.2f}**, which the book reads as "
+                    f"{value:,.2f} points.\n\nYou probably meant "
+                    f"**{likely:,.0f}**. Prices go in whole points, the way "
+                    "the ticket shows them: 280 is $2.80.")
+    return ""
+
+
 def _check_portion(portion: float | None) -> str:
     """
     Any share from a sliver to the lot, and nothing outside that.
@@ -2070,7 +2102,10 @@ async def slash_buy(interaction: discord.Interaction, ticker: str, note: str,
     if not await _gate(interaction, need="trade"):
         return
     await interaction.response.defer()
-    problem = _check_portion(portion)
+    quote   = await asyncio.to_thread(feed.quote_or_none, ticker)
+    pts     = money.points(quote.price, quote.currency) if quote else None
+    problem = (_check_price_units(pts, limit=limit, target=target, stop=stop)
+               or _check_portion(portion))
     if problem:
         await interaction.followup.send(problem, ephemeral=True)
         return
@@ -2207,7 +2242,10 @@ async def slash_sell(interaction: discord.Interaction, ticker: str, note: str,
     if not await _gate(interaction, need="trade"):
         return
     await interaction.response.defer()
-    problem = _check_portion(portion)
+    quote   = await asyncio.to_thread(feed.quote_or_none, ticker)
+    pts     = money.points(quote.price, quote.currency) if quote else None
+    problem = (_check_price_units(pts, limit=limit, target=target, stop=stop)
+               or _check_portion(portion))
     if problem:
         await interaction.followup.send(problem, ephemeral=True)
         return
