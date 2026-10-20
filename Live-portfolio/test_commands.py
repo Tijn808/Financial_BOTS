@@ -791,7 +791,9 @@ def test_opening_asks_for_the_plan_outright(tmp: Path) -> None:
 
     units = {c.value for c in command("buy")._params["unit"].choices}
     check("the size says what unit it is in",
-          units == {"stake", "pounds", "quantity"}, str(units))
+          units == {"percent", "stake", "pounds", "quantity"}, str(units))
+    check("including percent of the book, which is what people think in",
+          "percent" in units, str(units))
 
 
 def test_each_unit_sizes_correctly(tmp: Path) -> None:

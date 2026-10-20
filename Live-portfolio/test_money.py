@@ -576,6 +576,91 @@ def test_a_price_survives_the_round_trip() -> None:
         config.SPREAD_BET = False
 
 
+def test_sizing_by_percent_of_the_book() -> None:
+    """
+    The unit everybody actually thinks in. The size marks are percentages and
+    the confirmation reports one, so "five percent of the book" was being
+    worked out by hand into pounds and then into a stake before it could be
+    typed in at all.
+    """
+    import test_commands as T
+    import feed, paper
+
+    with tempfile.TemporaryDirectory() as tmp:
+        T.install(Path(tmp))
+        config.SPREAD_BET = True
+        config.ALLOW_SHORTS = True
+        config.STARTING_CASH = 10_002_650.64
+        config.MAX_ORDER_USD = 2_000_530.0
+        config.MAX_POSITION_USD = 3_000_795.0
+        config.MAX_GROSS_EXPOSURE_USD = 15_003_976.0
+        fixed_rate(0.7502)
+        feed.quote_or_none = lambda t: feed.Quote("FISN", 2.91, "stub", 0.0, "USD")
+        feed.marks = lambda ts: {t.upper(): 2.91 for t in ts}
+        try:
+            i = T.run("sell", T.StubInteraction(1, "Ava"), ticker="FISN",
+                      note="overvalued", size=5.0, unit="percent",
+                      stop=350.0, horizon="swing", portion=100.0)
+            said = i.text()
+
+            # £10,002,650.64 x 5% = £500,132.53, at 291 points a unit.
+            check("five percent of the book is five percent of the book",
+                  "£500,132" in said, said[:300])
+            check("and it reads back as five percent",
+                  "**5.0%** of the book" in said, said[:300])
+            check("the stake it works out to is on the ticket line",
+                  "£1,718.67 per point" in said, said[:400])
+            check("with the share equivalent beside it",
+                  "229,095 shares outright" in said, said[:400])
+        finally:
+            config.SPREAD_BET = False
+            T._standard_book_size()
+
+
+def test_the_stake_is_always_on_the_confirmation() -> None:
+    """
+    It went missing once already, swallowed by an unrelated rewrite. It is
+    the one thing the filler asked for, so it is worth a check of its own.
+    """
+    import test_commands as T
+    import feed
+
+    with tempfile.TemporaryDirectory() as tmp:
+        T.install(Path(tmp))
+        config.SPREAD_BET = True
+        fixed_rate(0.7502)
+        feed.quote_or_none = lambda t: feed.Quote(t, 14.30, "stub", 0.0, "USD")
+        feed.marks = lambda ts: {t.upper(): 14.30 for t in ts}
+        try:
+            for unit, size in (("percent", 1.0), ("stake", 5.0),
+                               ("pounds", 1430.0), ("quantity", 100.0)):
+                i = T.run("buy", T.StubInteraction(1, "Ava"), ticker="SOFI",
+                          note="x", size=size, unit=unit)
+                if "per point" not in i.text():
+                    check("every way of sizing still reports the stake", False,
+                          f"{unit} did not")
+                    return
+            check("every way of sizing still reports the stake", True)
+        finally:
+            config.SPREAD_BET = False
+            T._standard_book_size()
+
+
+def test_percent_of_the_book_has_an_upper_end() -> None:
+    import test_commands as T
+    import feed, paper
+
+    with tempfile.TemporaryDirectory() as tmp:
+        T.install(Path(tmp))
+        feed.quote_or_none = lambda t: feed.Quote(t, 14.30, "stub", 0.0, "USD")
+        feed.marks = lambda ts: {t.upper(): 14.30 for t in ts}
+        i = T.run("buy", T.StubInteraction(1, "Ava"), ticker="SOFI", note="x",
+                  size=150.0, unit="percent")
+        check("more of the book than there is, is refused",
+              "more than the book" in i.text(), i.text()[:200])
+        check("and nothing is queued", paper.pending() == [])
+
+
 # ── Run ───────────────────────────────────────────────────────────────────────
 
 def main() -> None:
@@ -611,6 +696,11 @@ def main() -> None:
     test_a_typed_stop_can_actually_fire()
     test_messages_that_ask_for_a_price_speak_in_points()
     test_a_price_survives_the_round_trip()
+
+    print("\nSizing by percent of the book")
+    test_sizing_by_percent_of_the_book()
+    test_the_stake_is_always_on_the_confirmation()
+    test_percent_of_the_book_has_an_upper_end()
 
     print("\nThrough a real fill")
     test_a_pence_fill_is_not_booked_a_hundred_times_over()

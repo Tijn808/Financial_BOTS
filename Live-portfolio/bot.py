@@ -787,6 +787,14 @@ async def _resolve_size(ticker: str, size: float | None, unit: str,
     stake    = size if unit == "stake"    else None
     pounds   = size if unit == "pounds"   else None
 
+    if unit == "percent" and size is not None:
+        if size > 100:
+            return None, (f"{size:,.0f}% of the book in one trade is more than "
+                          "the book. The most is 100.")
+        account = await asyncio.to_thread(paper.Book)
+        equity  = account.equity() or config.STARTING_CASH
+        pounds  = equity * size / 100.0
+
     if size is not None and size <= 0:
         return None, "A size has to be above zero."
 
@@ -927,6 +935,26 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
         value = f"{_usd(cash_after)}\n{_share(cash_after, equity)} of the book",
         inline=True)
     embed.add_field(name="Book", value=_usd(equity), inline=True)
+    # What goes on the ticket. The filler asked to be told the stake rather
+    # than work it out, so it is on every request, and on the person's own
+    # confirmation too: it is the number that makes "five percent of the
+    # book" mean something concrete before they commit to it.
+    if config.SPREAD_BET and raw:
+        stake = money.stake_per_point(decision.quantity, market or 0.0, raw, native)
+        line  = f"**{_usd(stake)} per point**"
+        if stake and stake < config.MIN_STAKE_WARN:
+            line += "\n⚠️ may be under IG's minimum for this one"
+        real = None
+        if money.normalise(native)[0] != config.BOOK_CURRENCY:
+            try:
+                rate = money.rate(money.normalise(native)[0], config.BOOK_CURRENCY)
+                real = value / (raw / 100.0 * rate) if raw and rate else None
+            except money.RateError:
+                real = None
+        if real and abs(real - decision.quantity) > decision.quantity * 0.02:
+            line += f"\n_same money as about {real:,.0f} shares outright_"
+        embed.add_field(name="Size on the ticket", value=line, inline=True)
+
     # How far in this takes them. Said as a share of a full position, which
     # is how the size was given and how people talk about it, rather than as
     # a share count nobody decided on.
@@ -1895,6 +1923,11 @@ async def on_command_error(interaction: discord.Interaction, error) -> None:
 # ── Requesting ────────────────────────────────────────────────────────────────
 
 _SIZE_UNITS = {
+    # Percent first, because it is the one everybody actually thinks in: the
+    # size marks are percentages, the confirmation reports a percentage, and
+    # "five percent of the book" was being worked out by hand into pounds and
+    # then into a stake before it could be typed.
+    "percent":  ("percent of the book", "5 means five percent of the book"),
     "stake":    ("per point", "£ a point, as the IG ticket is written"),
     "pounds":   ("pounds",    "total £ exposure"),
     "quantity": ("units",     "units, which is the stake times a hundred"),
@@ -1976,8 +2009,8 @@ async def _size_autocomplete(interaction: discord.Interaction, current: str):
     target="Where you take profit.",
     stop="Where you admit you were wrong.",
     horizon="How long you mean to hold it.",
-    portion="What share of a full position this is: 100 for all of it, 50 for "
-            "half, any number in between.",
+    portion="What share of a FULL POSITION this is (not of the book): 100 for "
+            "all of it, 50 for half.",
     limit="Optional — the most you will pay. Omitted means at market.",
 )
 @app_commands.choices(horizon=_HORIZON_CHOICES, unit=_UNIT_CHOICES)
