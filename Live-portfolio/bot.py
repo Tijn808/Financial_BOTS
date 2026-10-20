@@ -197,6 +197,22 @@ def _cap_note(part: float, whole: float, cap_pct: float) -> str:
     return ""
 
 
+def _ticket(price: float | None, entry: dict | None = None) -> str:
+    """
+    A book price written the way the broker's ticket shows it.
+
+    The inverse of _typed, for the handful of messages that ask somebody to
+    go and read or enter a price. Elsewhere the book's own units are the
+    right ones, since they are what the cash and the returns are in.
+    """
+    if price is None:
+        return "—"
+    if not config.SPREAD_BET:
+        return f"{price:,.2f}"
+    native = (entry or {}).get("currency") or money.minor_of(config.BOOK_CURRENCY)
+    return _native(money.points(price, config.BOOK_CURRENCY), native)
+
+
 def _typed(price: float | None, currency: str) -> float | None:
     """
     A price somebody typed, in book money.
@@ -308,17 +324,22 @@ def _position_word(qty: float) -> str:
 
 
 def _order_words(e: dict) -> str:
-    """The order type as a person would say it."""
+    """
+    The order type as a person would say it.
+
+    Levels are written the way the ticket shows them, because this phrase is
+    read beside a price somebody is about to go and look up or type in.
+    """
     kind = e.get("order_type") or paper.MARKET
     if kind == paper.TRAILING:
         return f"trailing stop {e.get('trail_pct', 0):,.0f}% back"
     if kind == paper.STOP_LIMIT:
-        return (f"stop-limit, fires {e.get('trigger', 0):,.2f} "
-                f"limit {e.get('limit', 0):,.2f}")
+        return (f"stop-limit, fires {_ticket(e.get('trigger'), e)} "
+                f"limit {_ticket(e.get('limit'), e)}")
     if kind == paper.STOP:
-        return f"stop at {e.get('trigger', 0):,.2f}"
+        return f"stop at {_ticket(e.get('trigger'), e)}"
     if kind == paper.LIMIT:
-        return f"limit {e.get('limit', 0):,.2f}"
+        return f"limit {_ticket(e.get('limit'), e)}"
     return "at market"
 
 
@@ -356,7 +377,9 @@ async def _marks_for(tickers) -> tuple[dict[str, float], set[str]]:
 
 async def _benchmark() -> float | None:
     quote = await asyncio.to_thread(feed.quote_or_none, config.BENCHMARK_TICKER)
-    return quote.price if quote else None
+    # in_book, not price: the benchmark is stored on fills and compared with
+    # later readings, so it has to be taken in the same units every time.
+    return quote.in_book if quote else None
 
 
 # ── Autocomplete ──────────────────────────────────────────────────────────────
@@ -983,7 +1006,7 @@ class PaperBot(discord.Client):
         quote = await asyncio.to_thread(feed.quote_or_none, config.BENCHMARK_TICKER)
         if quote:
             print(f"  ok    prices      : {config.BENCHMARK_TICKER} "
-                  f"{quote.price:,.2f} via {quote.source}")
+                  f"{_usd(quote.in_book)} via {quote.source}")
         else:
             print(f"  note  prices      : no {config.BENCHMARK_TICKER} quote — the "
                   "benchmark will be blank and the fill typo guard cannot run")
@@ -1492,12 +1515,18 @@ class PaperBot(discord.Client):
             embed = discord.Embed(
                 title = f"🛑 Stop went — {order['side']} {order['quantity']:,.0f} "
                         f"${order['ticker']}",
+                # This one asks her for a price, so it speaks in the units
+                # she will type it in. Everywhere else the book's own are
+                # fine; here a mismatch invites the decimal that the typo
+                # guard exists to catch.
                 description = f"{_order_words(order)}. The price reached "
-                              f"**{order['trigger_price']:,.2f}**, through the "
-                              f"{level:,.2f} level.\n\nIt will have filled at the "
-                              "broker. Confirm what it actually got with "
-                              f"`/fill {order['id']} <price>` — until then the "
-                              "book still shows the position.",
+                              f"**{_ticket(order['trigger_price'], order)}**, "
+                              f"through the {_ticket(level, order)} level."
+                              "\n\nIt will have filled at the broker. Confirm "
+                              "what it actually got with "
+                              f"`/fill {order['id']} <price>`, in the same "
+                              "units the ticket shows. Until then the book "
+                              "still shows the position.",
                 color = COLORS["danger"],
             )
             who = f"{_ping_user(order['user_id'])} {self._mention()}".strip()
@@ -1506,8 +1535,9 @@ class PaperBot(discord.Client):
         for order in near:
             await self._post(discord.Embed(
                 title = f"⚠️ Close to the stop on ${order['ticker']}",
-                description = f"{order['price']:,.2f} against a stop at "
-                              f"{order['level']:,.2f} — {order['gap']:.1f}% away. "
+                description = f"{_ticket(order['price'], order)} against a stop "
+                              f"at {_ticket(order['level'], order)} — "
+                              f"{order['gap']:.1f}% away. "
                               "Said once, so nobody is surprised if it goes.",
                 color = COLORS["refused"],
             ), content=_ping_user(order["user_id"]))
@@ -1927,7 +1957,18 @@ async def slash_stop(interaction: discord.Interaction, ticker: str,
     limit   = _typed(limit, native)
 
     if trail:
-        kind, level = paper.TRAILING, (price * (1 - trail / 100.0) if price else None)
+        # A trail protects whichever way the position faces. On a long it sits
+        # below the price and follows it up; on a short it sits above and
+        # follows it down. Hardcoding the long case put a short's stop on the
+        # wrong side, where it fired the moment it was placed, which read as
+        # the bot refusing a perfectly sensible order.
+        kind = paper.TRAILING
+        if price is None:
+            level = None
+        elif side == "SELL":                 # protecting a long
+            level = price * (1 - trail / 100.0)
+        else:                                # protecting a short
+            level = price * (1 + trail / 100.0)
     elif limit:
         kind, level = paper.STOP_LIMIT, trigger
     else:
@@ -3538,7 +3579,7 @@ async def slash_status(interaction: discord.Interaction):
     )
     embed.add_field(
         name  = f"{config.BENCHMARK_TICKER} probe",
-        value = (f"{_usd(probe.price)} via {probe.source}" if probe
+        value = (f"{_usd(probe.in_book)} via {probe.source}" if probe
                  else "unavailable — the benchmark column will be blank"),
         inline=False,
     )
@@ -3550,11 +3591,23 @@ async def slash_status(interaction: discord.Interaction):
             inline=False,
         )
     embed.add_field(
-        name  = "Limits (per member)",
-        value = (f"trade ≤ {config.MAX_ORDER_USD:,.0f} · "
-                 f"ticker ≤ {config.MAX_POSITION_USD:,.0f} · "
-                 f"gross ≤ {config.MAX_GROSS_EXPOSURE_USD:,.0f} · "
-                 f"shorts {'on' if config.ALLOW_SHORTS else 'off'} · no margin"),
+        # The book is shared, so these are the book's marks and not anybody's
+        # own allowance. They warn rather than refuse, and the amounts carry
+        # a currency sign like every other figure here.
+        name  = "Size marks (the whole book)",
+        value = (f"trade {config.MAX_ORDER_PCT:.0%} ({_usd(config.MAX_ORDER_USD)}) · "
+                 f"one name {config.MAX_POSITION_PCT:.0%} "
+                 f"({_usd(config.MAX_POSITION_USD)}) · "
+                 f"invested {config.MAX_GROSS_EXPOSURE_PCT:.0%} "
+                 f"({_usd(config.MAX_GROSS_EXPOSURE_USD)})\n"
+                 "Past these you are warned and asked to confirm, not stopped. "
+                 "Running out of cash still stops you.\n"
+                 + (f"Shorts {'on' if config.ALLOW_SHORTS else 'off'}. "
+                    "The book charges the full size against cash; IG only "
+                    "holds margin, so the book fills up well before the "
+                    "account does."
+                    if config.SPREAD_BET else
+                    f"Shorts {'on' if config.ALLOW_SHORTS else 'off'} · no margin")),
         inline=False,
     )
     embed.add_field(

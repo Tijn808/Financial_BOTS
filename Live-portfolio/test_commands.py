@@ -213,11 +213,23 @@ def waiting(uid):
     return mine[-1]["id"]
 
 
+def confirm(interaction: StubInteraction) -> StubInteraction:
+    """
+    Press whichever button says yes.
+
+    An outsized trade renames its own button to carry the amount, so looking
+    for the exact words "Request it" makes a test fail for the wrong reason.
+    """
+    label = next(c.label for c in interaction.views[-1].children
+                 if (c.label or "") != "Cancel")
+    return press(interaction, label)
+
+
 def request(user_id, name, ticker, qty, side="buy", **kw) -> int:
     """Request and confirm, returning the entry id."""
     kw.setdefault("note", "test")        # /buy will not run without one
     i = run(side, StubInteraction(user_id, name), ticker=ticker, quantity=qty, **kw)
-    press(i, "Request it")
+    confirm(i)
     return waiting(user_id)
 
 
@@ -602,7 +614,9 @@ def test_lifecycle(tmp: Path) -> None:
     i = run("log", StubInteraction(1, "Alice"))
     check("/log with nothing says so", "Nothing in the book" in i.text())
     i = run("status", StubInteraction(1, "Alice"))
-    check("/status works before any trade", "Limits" in i.text())
+    check("/status works before any trade", "Size marks" in i.text())
+    check("and it says the marks warn rather than stop you",
+          "warned and asked to confirm" in i.text(), i.text()[:300])
     check("/status explains the ping schedule", "digest" in i.text(), i.text())
     check("a brand new book is not nagged about reconciling",
           "Squared with the account" not in i.text(), i.text())
@@ -656,6 +670,64 @@ def test_lifecycle(tmp: Path) -> None:
     i = act("remove", StubInteraction(1, "Alice"), "Yes, remove it",
             entry=paper.recent(1, 1)[0]["id"])
     check("/remove with an id drops that one", "Removed entry" in i.text(), i.text())
+
+
+def test_a_trailing_stop_protects_a_short(tmp: Path) -> None:
+    """
+    A trail follows whichever way the position faces: below a long and above
+    a short. Hardcoding the long case put a short's stop on the wrong side,
+    where it fired the moment it was placed and read as the bot refusing a
+    perfectly sensible order.
+    """
+    print("\ntrailing a short")
+    install(tmp)
+    original = config.ALLOW_SHORTS
+    config.ALLOW_SHORTS = True
+    try:
+        fill(request(1, "Ava", "AAPL", 100, side="sell", note="short it"), 345.0)
+        check("the position is short", paper.Book().position_size("AAPL") == -100)
+
+        i = run("stop", StubInteraction(1, "Ava"), ticker="AAPL", trail=8.0)
+        check("a trail on a short is accepted",
+              "fire immediately" not in i.text(), i.text()[:200])
+
+        stop = [e for e in paper.pending()
+                if e.get("order_type") == paper.TRAILING][-1]
+        level = paper.trigger_level(stop)
+        check("and it sits above the price, not below",
+              level > 345.0, f"{level} against a mark of 345")
+        check("eight percent above it",
+              abs(level - 345.0 * 1.08) < 0.01, str(level))
+
+        # It ratchets down as the short goes the right way, and never back up.
+        paper.mark_resting(stop["id"], by="Jodie")
+        paper.watch_resting({"AAPL": 300.0})
+        lower = paper.trigger_level([e for e in paper.resting()
+                                     if e["id"] == stop["id"]][0])
+        check("it follows the price down", abs(lower - 300.0 * 1.08) < 0.01,
+              str(lower))
+        # 310 is back up but still under the 324 level, so it must not fire
+        # and must not widen the stop either.
+        paper.watch_resting({"AAPL": 310.0})
+        held = paper.trigger_level([e for e in paper.resting()
+                                    if e["id"] == stop["id"]][0])
+        check("and never loosens again when it comes back",
+              abs(held - lower) < 0.01, f"{held} against {lower}")
+
+        went, _ = paper.watch_resting({"AAPL": 325.0})
+        check("it fires when the price goes through it", len(went) == 1, str(went))
+    finally:
+        config.ALLOW_SHORTS = original
+
+
+def test_a_trailing_stop_still_protects_a_long(tmp: Path) -> None:
+    install(tmp)
+    fill(request(1, "Ava", "AAPL", 100, note="long it"), 345.0)
+    run("stop", StubInteraction(1, "Ava"), ticker="AAPL", trail=8.0)
+    stop  = [e for e in paper.pending() if e.get("order_type") == paper.TRAILING][-1]
+    level = paper.trigger_level(stop)
+    check("a long's trail sits below the price",
+          abs(level - 345.0 * 0.92) < 0.01, str(level))
 
 
 def test_a_buy_has_to_say_why(tmp: Path) -> None:
@@ -1835,6 +1907,8 @@ if __name__ == "__main__":
         test_request_and_fill(root)
         test_cancel_and_reject(root)
         test_lifecycle(root)
+        test_a_trailing_stop_protects_a_short(root)
+        test_a_trailing_stop_still_protects_a_long(root)
         test_a_buy_has_to_say_why(root)
         test_horizon_is_part_of_the_plan(root)
         test_overrunning_a_horizon_is_noticed(root)

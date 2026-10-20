@@ -524,6 +524,55 @@ def test_a_typed_stop_can_actually_fire() -> None:
             config.SPREAD_BET = False
 
 
+def test_messages_that_ask_for_a_price_speak_in_points() -> None:
+    """
+    Everywhere else the book's own units are right, because they are what the
+    cash and the returns are in. But a message telling somebody to go and read
+    or type a price has to use the units they will read and type it in, or it
+    invites the decimal slip the typo guard exists to catch.
+    """
+    import bot, paper
+    config.SPREAD_BET = True
+    try:
+        order = {"order_type": paper.STOP, "trigger": 13.00, "currency": "USc"}
+        check("a stop level reads as points",
+              bot._order_words(order) == "stop at 1,300 pts",
+              bot._order_words(order))
+        check("and so does a bare ticket price",
+              bot._ticket(12.50, order) == "1,250 pts", bot._ticket(12.50, order))
+
+        london = {"order_type": paper.STOP, "trigger": 6.00, "currency": "GBp"}
+        check("a London level reads as points too",
+              bot._order_words(london) == "stop at 600 pts",
+              bot._order_words(london))
+
+        check("a trailing stop says the trail, not a level",
+              "8% back" in bot._order_words(
+                  {"order_type": paper.TRAILING, "trail_pct": 8}))
+    finally:
+        config.SPREAD_BET = False
+
+    check("and outside spread betting it is left plain",
+          bot._ticket(13.0) == "13.00", bot._ticket(13.0))
+
+
+def test_a_price_survives_the_round_trip() -> None:
+    """What _typed reads in, _ticket must write back out unchanged."""
+    import bot
+    config.SPREAD_BET = True
+    try:
+        bad = []
+        for typed, ccy in ((1430.0, "USc"), (614.1, "GBp"), (600.0, "USc")):
+            book = bot._typed(typed, ccy)
+            back = bot._ticket(book, {"currency": ccy})
+            want = f"{typed:,.0f} pts"
+            if back != want:
+                bad.append(f"{typed} {ccy} -> {book} -> {back!r}, wanted {want!r}")
+        check("typed in, same number out", not bad, "; ".join(bad))
+    finally:
+        config.SPREAD_BET = False
+
+
 # ── Run ───────────────────────────────────────────────────────────────────────
 
 def main() -> None:
@@ -557,6 +606,8 @@ def main() -> None:
     test_amounts_still_convert_properly()
     test_every_typed_price_crosses_once()
     test_a_typed_stop_can_actually_fire()
+    test_messages_that_ask_for_a_price_speak_in_points()
+    test_a_price_survives_the_round_trip()
 
     print("\nThrough a real fill")
     test_a_pence_fill_is_not_booked_a_hundred_times_over()
