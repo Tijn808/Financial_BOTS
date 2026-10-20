@@ -377,6 +377,38 @@ def test_costs(tmp: Path) -> None:
     real_costs()
 
 
+def test_a_record_needs_the_right_sign(tmp: Path) -> None:
+    """
+    The first trade used to become both the best and the worst, because the
+    only test was whether anything was there yet. One winning trade was
+    posted as the biggest loss, with its profit beside it.
+    """
+    print("\nrecords need the right sign")
+    fresh_book(tmp); zero_costs()
+
+    trade(1, "WIN", "BUY", 100, 10.0, name="Ava")
+    trade(1, "WIN", "SELL", 100, 12.0, name="Ava")
+    r = paper.records()
+    check("one winner is the biggest win",
+          r["biggest_win"] and r["biggest_win"]["value"] > 0,
+          str(r["biggest_win"]))
+    check("and there is no biggest loss yet",
+          r["biggest_loss"] is None, str(r["biggest_loss"]))
+
+    trade(1, "LOSE", "BUY", 100, 10.0, name="Ava")
+    trade(1, "LOSE", "SELL", 100, 8.0, name="Ava")
+    r = paper.records()
+    check("a real loser takes the loss record",
+          r["biggest_loss"] and r["biggest_loss"]["ticker"] == "LOSE"
+          and r["biggest_loss"]["value"] < 0, str(r["biggest_loss"]))
+    check("and the winner keeps the win record",
+          r["biggest_win"]["ticker"] == "WIN", str(r["biggest_win"]))
+    check("the two are different trades",
+          r["biggest_win"]["id"] != r["biggest_loss"]["id"])
+
+    real_costs()
+
+
 def test_overnight_funding(tmp: Path) -> None:
     """
     A CFD long is a borrowed position, so it costs money to hold. A cash
@@ -1875,6 +1907,7 @@ if __name__ == "__main__":
         test_buy_and_sell(root)
         test_averaging_and_partial(root)
         test_costs(root)
+        test_a_record_needs_the_right_sign(root)
         test_overnight_funding(root)
         test_shorting(root)
         test_borrow(root)

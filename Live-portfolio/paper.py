@@ -1937,7 +1937,20 @@ def records() -> dict:
         "fastest_flip": None, "biggest_trade": None,
     }
 
-    def offer(key: str, row: dict, value: float, better) -> None:
+    def offer(key: str, row: dict, value: float, better, *,
+              sign: int = 0) -> None:
+        """
+        Keep this row if it beats what is there.
+
+        `sign` is what stops the first trade becoming both the best and the
+        worst at once: a record for the biggest loss is only a record if it
+        actually lost. Without it a single winning trade was posted under
+        both headings, with the same number beside each.
+        """
+        if sign > 0 and value <= 0:
+            return
+        if sign < 0 and value >= 0:
+            return
         current = best[key]
         if current is None or better(value, current["value"]):
             best[key] = {**row, "value": value}
@@ -1971,8 +1984,8 @@ def records() -> dict:
             continue
 
         pnl = account.pnl_by_trade.get(entry["id"], 0.0)
-        offer("biggest_win",  row, pnl, lambda a, b: a > b)
-        offer("biggest_loss", row, pnl, lambda a, b: a < b)
+        offer("biggest_win",  row, pnl, lambda a, b: a > b, sign=1)
+        offer("biggest_loss", row, pnl, lambda a, b: a < b, sign=-1)
 
         held = account.hold_days.get(entry["id"], 0.0)
         offer("longest_hold", row, held, lambda a, b: a > b)
@@ -1998,8 +2011,8 @@ def records() -> dict:
                 "stop": plan.get("stop"), "exit": plan.get("exit"),
                 "exit_id": plan.get("exit_id"),
             }
-            offer("best_r",  row, r, lambda a, b: a > b)
-            offer("worst_r", row, r, lambda a, b: a < b)
+            offer("best_r",  row, r, lambda a, b: a > b, sign=1)
+            offer("worst_r", row, r, lambda a, b: a < b, sign=-1)
 
     # Equity records, from the snapshots.
     peak = None

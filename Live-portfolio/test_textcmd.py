@@ -495,6 +495,51 @@ def test_discovering_content_hands_over_to_a_fresh_start(tmp: Path) -> None:
           str(paper.load()["last_seen_message_id"]))
 
 
+def test_it_notices_the_intent_with_nothing_new_to_read(tmp: Path) -> None:
+    """
+    The self-healing path could never fire in ordinary running. on_message
+    keeps the read mark current whether or not it can see what was said, so
+    by the next start the catch-up had an empty list and learned nothing. The
+    flag stayed unset forever and the intent went unnoticed.
+    """
+    install(tmp)
+    paper.mark_online(500)
+    paper.set_content_intent(False)
+
+    # Everything is already read, and it all has text, as it would once the
+    # intent is switched on in the portal.
+    channel = StubChannel([StubMessage(100, "morning", hours_ago=2),
+                           StubMessage(200, "any thoughts on NVDA", hours_ago=1)])
+    client = _catch_up(channel, reading=False)
+
+    check("it reads back a little anyway, just to find out",
+          paper.content_intent_ok(), "the flag is still unset")
+    check("and hands over to a start that can listen live", client.closed)
+    check("without acting on messages it has already seen",
+          paper.pending() == [], str(paper.pending()))
+
+
+def test_the_probe_does_not_replay_old_requests(tmp: Path) -> None:
+    """Those messages were handled when they were posted. Again would be twice."""
+    install(tmp)
+    paper.mark_online(500)
+    paper.set_content_intent(False)
+    channel = StubChannel([StubMessage(100, "buy AAPL 10 note old", hours_ago=2)])
+    _catch_up(channel, reading=False)
+    check("an already-read request is not queued a second time",
+          paper.pending() == [], str(paper.pending()))
+
+
+def test_no_probe_once_it_is_already_listening(tmp: Path) -> None:
+    install(tmp)
+    paper.mark_online(500)
+    paper.set_content_intent(True)
+    channel = StubChannel([StubMessage(100, "morning", hours_ago=2)])
+    _catch_up(channel, reading=True)
+    check("a bot already reading text does not go looking",
+          channel.pages == 1, f"{channel.pages} history calls")
+
+
 def test_mark_never_walks_backwards(tmp: Path) -> None:
     install(tmp)
     paper.mark_online(500)
@@ -1108,6 +1153,9 @@ def main() -> None:
         test_first_ever_run_announces_nothing,
         test_blind_to_content_falls_back_to_a_notice,
         test_discovering_content_hands_over_to_a_fresh_start,
+        test_it_notices_the_intent_with_nothing_new_to_read,
+        test_the_probe_does_not_replay_old_requests,
+        test_no_probe_once_it_is_already_listening,
         test_mark_never_walks_backwards,
         test_absence_survives_a_broken_timestamp,
     ]

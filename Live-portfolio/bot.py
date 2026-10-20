@@ -1179,7 +1179,30 @@ class PaperBot(discord.Client):
 
         theirs = [m for m in messages
                   if not m.author.bot and m.type in _HUMAN_MESSAGE]
+
+        # The probe needs something a person wrote, and in ordinary running
+        # there is nothing new to read back: on_message keeps the mark current
+        # whether or not it can see what was said, so by the next start the
+        # catch-up has an empty list and learns nothing. Without this the flag
+        # could never flip and the intent would stay unnoticed forever.
+        if not theirs and not self.reading_text:
+            try:
+                recent = [m async for m in channel.history(limit=20)]
+                theirs = [m for m in recent
+                          if not m.author.bot and m.type in _HUMAN_MESSAGE]
+                probe_only = True
+            except Exception:
+                probe_only = False
+        else:
+            probe_only = False
+
         readable = await self._settle_content(theirs)
+        if probe_only:
+            # Those were read to test the connection, not to act on. Anything
+            # among them was already handled when it was first posted.
+            if newest:
+                await asyncio.to_thread(paper.mark_online, newest)
+            return
 
         if not readable:
             if newest:
