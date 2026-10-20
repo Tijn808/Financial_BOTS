@@ -742,34 +742,34 @@ class ConfirmAction(ExpiringView):
         self.stop()
 
 
-async def _resolve_size(ticker: str, quantity: int | None, stake: float | None,
-                        pounds: float | None,
+async def _resolve_size(ticker: str, size: float | None, unit: str,
                         plan: dict | None = None) -> tuple[float | None, str]:
     """
-    Work out how big the trade is, from whichever way it was given.
+    Work out how big the trade is, from a number and the unit it is in.
 
     "25,000 SoFi" is ambiguous and it has already cost us: it was read as
     25,000 units, which is £250 a point, against the £23 a point actually
     placed. Eleven times over, from a number that looked perfectly ordinary.
-    So the size has to be said in a way that cannot be read two ways, and
-    exactly one of the three is accepted.
 
-    stake is the ticket's own unit. pounds is what most people mean when they
-    say a number. units are what the book counts in, and are simply the stake
-    times a hundred.
+    A number beside a unit cannot be read two ways, and both can be asked for
+    outright, which three alternative fields never could: exactly one was
+    wanted and Discord has no way to say that, so all three had to sit in the
+    optional list looking like extras.
     """
-    given = [x for x in (quantity, stake, pounds) if x]
-    if not given:
+    quantity = size if unit == "quantity" else None
+    stake    = size if unit == "stake"    else None
+    pounds   = size if unit == "pounds"   else None
+
+    if size is not None and size <= 0:
+        return None, "A size has to be above zero."
+
+    if size is None:
         # Adding to something already being built needs no size: the plan
         # already said how big it gets and in how many goes, so the next one
         # is simply what is left over the clips still to take.
         if plan and plan.get("next_clip"):
             return float(plan["next_clip"]), ""
-        return None, ("Say how big: `stake` for pounds a point, `pounds` for "
-                      "total exposure, or `quantity` in units. One of the three.")
-    if len(given) > 1:
-        return None, ("Give the size once: `stake`, `pounds` or `quantity`, "
-                      "not more than one.")
+        return None, ("Say how big, and in what: a `size` and a `unit`.")
 
     if quantity:
         return float(quantity), ""
@@ -1888,6 +1888,17 @@ async def on_command_error(interaction: discord.Interaction, error) -> None:
 
 # ── Requesting ────────────────────────────────────────────────────────────────
 
+_SIZE_UNITS = {
+    "stake":    ("per point", "£ a point, as the IG ticket is written"),
+    "pounds":   ("pounds",    "total £ exposure"),
+    "quantity": ("units",     "units, which is the stake times a hundred"),
+}
+
+_UNIT_CHOICES = [
+    app_commands.Choice(name=f"{label} — {blurb}", value=key)
+    for key, (label, blurb) in _SIZE_UNITS.items()
+]
+
 _HORIZON_CHOICES = [
     app_commands.Choice(name=f"{label} — {blurb}", value=key)
     for key, (label, _days, blurb) in config.HORIZONS.items()
@@ -1953,24 +1964,21 @@ async def _size_autocomplete(interaction: discord.Interaction, current: str):
 @client.tree.command(name="buy", description="Request a buy — no price, she fills it")
 @app_commands.describe(
     ticker="Ticker symbol, e.g. AAPL",
-    note="Why. Required — / will do if you really have nothing to say.",
-    stake="Size: £ per point, as the IG ticket is written. One of these three.",
-    pounds="Size: total £ exposure. What most people mean by \"25k\".",
-    quantity="Size: units, which is the stake times a hundred.",
-    target="Where you take profit. Required to open; carried over after.",
-    stop="Where you admit you were wrong. Required to open; carried over after.",
-    horizon="How long you mean to hold it. Required to open; carried over after.",
+    note="Why. / will do if you really have nothing to say.",
+    size="How big. The unit below says what this number means.",
+    unit="What the size is in.",
+    target="Where you take profit.",
+    stop="Where you admit you were wrong.",
+    horizon="How long you mean to hold it.",
     limit="Optional — the most you will pay. Omitted means at market.",
-    full_size="Optional — the full position you are building to.",
+    full_size="Optional — the full position you are building to. Starts a build.",
     clips="Optional — how many buys to get there. Sets your clip size.",
 )
-@app_commands.choices(horizon=_HORIZON_CHOICES)
-@app_commands.autocomplete(quantity=_size_autocomplete)
+@app_commands.choices(horizon=_HORIZON_CHOICES, unit=_UNIT_CHOICES)
 async def slash_buy(interaction: discord.Interaction, ticker: str, note: str,
-                    stake: float | None = None, pounds: float | None = None,
-                    quantity: int | None = None,
-                    limit: float | None = None, target: float | None = None,
-                    stop: float | None = None, horizon: str = "",
+                    size: float, unit: str, target: float, stop: float,
+                    horizon: str,
+                    limit: float | None = None,
                     full_size: int | None = None, clips: int | None = None):
     # Required rather than optional, and deliberately not validated beyond
     # being present. The point is not the sentence, it is being made to stop
@@ -1993,7 +2001,7 @@ async def slash_buy(interaction: discord.Interaction, ticker: str, note: str,
         # the count: clip three reads as clip one, for ever. The plan is read
         # back from the entry that stated it instead.
 
-    size, problem = await _resolve_size(ticker, quantity, stake, pounds, plan)
+    size, problem = await _resolve_size(ticker, size, unit, plan)
     if problem:
         await interaction.followup.send(problem, ephemeral=True)
         return
@@ -2017,13 +2025,59 @@ async def slash_buy(interaction: discord.Interaction, ticker: str, note: str,
                    stop, note, horizon, full_size, clips)
 
 
+@client.tree.command(
+    name="add",
+    description="Add to something you already hold — the plan carries over")
+@app_commands.describe(
+    ticker="Which position to add to",
+    note="Why you are adding.",
+    size="Optional — leave it out and it takes the next clip of your plan.",
+    unit="What the size is in, if you gave one.",
+)
+@app_commands.choices(unit=_UNIT_CHOICES)
+@app_commands.autocomplete(ticker=_held_autocomplete)
+async def slash_add(interaction: discord.Interaction, ticker: str, note: str,
+                    size: float | None = None, unit: str = "quantity"):
+    """
+    The short way in for a position that already has a plan.
+
+    /buy asks for a plan because opening without one is the thing worth
+    preventing. Asking again for every tranche of a build would be asking a
+    question already answered, so this exists: the name, why, and nothing
+    else. The target, the stop, the horizon and the clip size all come from
+    what was stated when the position was opened.
+    """
+    if not await _gate(interaction, need="trade"):
+        return
+    await interaction.response.defer()
+
+    plan = await asyncio.to_thread(paper.open_plan, interaction.user.id, ticker)
+    if plan is None:
+        await interaction.followup.send(
+            f"You have no open plan in **${ticker.upper().lstrip('$')}**. "
+            "`/buy` opens one, and asks for the target, the stop and the "
+            "horizon while it does.", ephemeral=True)
+        return
+
+    resolved, problem = await _resolve_size(ticker, size, unit, plan)
+    if problem:
+        await interaction.followup.send(
+            problem + "\n\nOr leave the size out and it takes the next clip "
+            "of what you planned.", ephemeral=True)
+        return
+
+    side = plan.get("side") or "BUY"
+    await _propose(interaction, ticker, side, resolved, None,
+                   plan.get("target"), plan.get("stop"), note,
+                   plan.get("horizon") or "", None, None)
+
+
 @client.tree.command(name="sell", description="Request a sell — no price, she fills it")
 @app_commands.describe(
     ticker="Ticker symbol",
-    note="Why. Required — / will do if you really have nothing to say.",
-    stake="Size: £ per point, as the IG ticket is written. One of these three.",
-    pounds="Size: total £ exposure.",
-    quantity="Size: units, which is the stake times a hundred.",
+    note="Why. / will do if you really have nothing to say.",
+    size="How big. The unit below says what this number means.",
+    unit="What the size is in.",
     limit="Optional — the least you will accept. Omitted means at market.",
     target="Optional — where you take profit, if this opens a short.",
     stop="Optional — where you cut, if this opens a short.",
@@ -2031,11 +2085,10 @@ async def slash_buy(interaction: discord.Interaction, ticker: str, note: str,
     full_size="Optional — the full position you are building to, in shares.",
     clips="Optional — how many buys you mean to take to get there.",
 )
-@app_commands.choices(horizon=_HORIZON_CHOICES)
-@app_commands.autocomplete(ticker=_held_autocomplete, quantity=_size_autocomplete)
+@app_commands.choices(horizon=_HORIZON_CHOICES, unit=_UNIT_CHOICES)
+@app_commands.autocomplete(ticker=_held_autocomplete)
 async def slash_sell(interaction: discord.Interaction, ticker: str, note: str,
-                     stake: float | None = None, pounds: float | None = None,
-                     quantity: int | None = None,
+                     size: float, unit: str,
                      limit: float | None = None, target: float | None = None,
                      stop: float | None = None, horizon: str = "",
                      full_size: int | None = None, clips: int | None = None):
@@ -2054,7 +2107,7 @@ async def slash_sell(interaction: discord.Interaction, ticker: str, note: str,
         # it must not be copied onto the clips that follow it.
 
     size, problem = await _resolve_size(
-        ticker, quantity, stake, pounds,
+        ticker, size, unit,
         plan if (plan and plan.get("side") == "SELL") else None)
     if problem:
         await interaction.followup.send(problem, ephemeral=True)

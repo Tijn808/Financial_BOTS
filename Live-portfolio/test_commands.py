@@ -176,6 +176,22 @@ def command(name: str):
 
 
 def run(name: str, interaction: StubInteraction, **kwargs) -> StubInteraction:
+    """
+    Call a command's real callback.
+
+    /buy's plan fields are required in Discord, which means required in the
+    signature too, so they are filled in here rather than at ninety call
+    sites. Empty rather than real: the fixtures run with REQUIRE_PLAN off,
+    and a real stop would have every fixture trade queue a protective order
+    behind it and change what half these tests are looking at.
+    """
+    if name in ("buy", "sell"):
+        kwargs.setdefault("unit", "quantity")
+        if "size" not in kwargs:
+            kwargs.setdefault("size", 1.0)
+    if name == "buy":
+        for field, blank in (("target", None), ("stop", None), ("horizon", "")):
+            kwargs.setdefault(field, blank)
     asyncio.run(command(name).callback(interaction, **kwargs))
     for embed in interaction.embeds:
         problems = embed_problems(embed)
@@ -226,9 +242,24 @@ def confirm(interaction: StubInteraction) -> StubInteraction:
 
 
 def request(user_id, name, ticker, qty, side="buy", **kw) -> int:
-    """Request and confirm, returning the entry id."""
-    kw.setdefault("note", "test")        # /buy will not run without one
-    i = run(side, StubInteraction(user_id, name), ticker=ticker, quantity=qty, **kw)
+    """
+    Request and confirm, returning the entry id.
+
+    Fills in what the commands now insist on: a reason, a size with the unit
+    it is in, and on a buy a plan. The fixtures are about everything else, so
+    the plan is deliberately wide enough never to be the thing under test.
+    """
+    kw.setdefault("note", "test")
+    kw.setdefault("unit", "quantity")
+    if side == "buy":
+        # Python does not enforce the annotations, and the fixtures run with
+        # REQUIRE_PLAN off, so these go in empty. A real stop here would have
+        # every fixture trade queue a protective order behind it and change
+        # what half these tests are looking at.
+        kw.setdefault("target", None)
+        kw.setdefault("stop", None)
+        kw.setdefault("horizon", "")
+    i = run(side, StubInteraction(user_id, name), ticker=ticker, size=qty, **kw)
     confirm(i)
     return waiting(user_id)
 
@@ -513,8 +544,8 @@ def test_request_and_fill(tmp: Path) -> None:
     i = run("queue", StubInteraction(1, "Alice"))
     check("/queue on an empty queue says so", "all clear" in i.text().lower(), i.text())
 
-    i = run("buy", StubInteraction(1, "Alice"), ticker="AAPL", quantity=10,
-            target=400.0, stop=320.0, note="cheap here")
+    i = run("buy", StubInteraction(1, "Alice"), ticker="AAPL", size=10,
+            target=400.0, stop=320.0, note="cheap here", unit="quantity", horizon="swing")
     check("/buy offers a confirmation", bool(i.views), i.text())
     check("it shows the market price", "345" in i.text(), i.text())
     check("it shows the plan back", "target" in i.text(), i.text())
@@ -625,7 +656,7 @@ def test_lifecycle(tmp: Path) -> None:
           "Squared with the account" not in i.text(), i.text())
 
     fill(request(1, "Alice", "AAPL", 10, note="in"), 345.0)
-    i = run("sell", StubInteraction(1, "Alice"), ticker="AAPL", quantity=4, note="test")
+    i = run("sell", StubInteraction(1, "Alice"), ticker="AAPL", size=4, note="test", unit="quantity")
     press(i, "Request it")
     fill(waiting(1), 360.0)
     check("a partial sell leaves the rest", paper.Book().position_size("AAPL") == 6)
@@ -733,60 +764,95 @@ def test_a_trailing_stop_still_protects_a_long(tmp: Path) -> None:
           abs(level - 345.0 * 0.92) < 0.01, str(level))
 
 
-def test_opening_a_position_needs_a_plan(tmp: Path) -> None:
+def test_opening_asks_for_the_plan_outright(tmp: Path) -> None:
     """
-    Where you take profit, where you admit you were wrong, and how long you
-    mean to hold it. None can be reconstructed afterwards: a stop invented
-    after the fact is just the price it went to.
+    Discord prompts for a required option and buries an optional one in a
+    list nobody opens. The plan has to be required for it to be asked for.
     """
-    print("\nopening needs a plan")
+    print("\nopening asks for a plan")
     install(tmp)
-    config.REQUIRE_PLAN = True
-    try:
-        i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10,
-                note="x")
-        check("opening without one is refused",
-              "needs a plan" in i.text(), i.text()[:160])
-        check("and it names what is missing",
-              all(w in i.text() for w in ("stop", "target", "horizon")),
-              i.text()[:200])
-        check("nothing is queued", paper.pending() == [])
+    buy = {p.name: p.required for p in command("buy").parameters}
+    for field in ("ticker", "note", "size", "unit", "target", "stop", "horizon"):
+        if not buy.get(field):
+            check("everything a trade needs is asked for outright", False,
+                  f"{field} is still optional")
+            break
+    else:
+        check("everything a trade needs is asked for outright", True)
 
-        i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10,
-                note="x", stop=320.0, target=400.0)
-        check("two of three is still not a plan",
-              "needs a plan" in i.text() and "horizon" in i.text(), i.text()[:160])
+    for field in ("limit", "full_size", "clips"):
+        if buy.get(field):
+            check("and nothing else is", False, f"{field} is required")
+            break
+    else:
+        check("and nothing else is", True)
 
-        i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10,
-                note="earnings", stop=320.0, target=400.0, horizon="swing")
-        check("all three gets through", bool(i.views), i.text()[:160])
-    finally:
-        config.REQUIRE_PLAN = False
+    units = {c.value for c in command("buy")._params["unit"].choices}
+    check("the size says what unit it is in",
+          units == {"stake", "pounds", "quantity"}, str(units))
 
 
-def test_adding_to_a_position_carries_the_plan(tmp: Path) -> None:
-    """A later clip is the name and a reason. The plan is already on record."""
+def test_each_unit_sizes_correctly(tmp: Path) -> None:
+    """
+    A number beside a unit cannot be read two ways. "25,000 SoFi" could, and
+    was: 25,000 units is £250 a point against the £23 actually placed.
+    """
+    install(tmp)
+    plan = dict(target=999_999.0, stop=0.01, horizon="swing", note="x")
+
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", size=2.0,
+            unit="stake", **plan)
+    check("a stake of 2 is 200 units", "BUY 200 $AAPL" in i.text(), i.text()[:90])
+
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", size=3450.0,
+            unit="pounds", **plan)
+    check("£3,450 is 10 units", "BUY 10 $AAPL" in i.text(), i.text()[:90])
+
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", size=10.0,
+            unit="quantity", **plan)
+    check("and 10 units is 10 units", "BUY 10 $AAPL" in i.text(), i.text()[:90])
+
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", size=-5.0,
+            unit="quantity", **plan)
+    check("a negative size is refused",
+          "above zero" in i.text(), i.text()[:90])
+
+
+def test_adding_carries_the_plan(tmp: Path) -> None:
+    """
+    /buy asks for a plan because opening without one is worth preventing.
+    Asking again for every tranche would be asking a question already
+    answered, so /add is the name, why, and nothing else.
+    """
     print("\nadding to a position")
     install(tmp)
-    config.REQUIRE_PLAN = True
-    try:
-        i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10,
-                note="earnings", stop=320.0, target=400.0, horizon="swing",
-                full_size=30, clips=3)
-        confirm(i)
-        paper.fill(paper.pending()[0]["id"], 345.0, by="Jodie")
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="earnings",
+            size=10.0, unit="quantity", target=400.0, stop=320.0,
+            horizon="swing", full_size=30, clips=3)
+    confirm(i)
+    paper.fill(paper.pending()[0]["id"], 345.0, by="Jodie")
 
-        # Nothing but the ticker and why.
-        i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="adding")
-        said = i.text()
-        check("a later clip needs no plan of its own", bool(i.views), said[:160])
-        check("the size comes from the plan", "BUY 10 $AAPL" in said, said[:120])
-        check("and it knows which clip this is", "clip 2 of 3" in said, said[:300])
-        check("the target carries over", "400.00" in said, said[:300])
-        check("so does the stop", "320.00" in said, said[:300])
-        check("and so does the horizon", "Swing" in said, said[:300])
-    finally:
-        config.REQUIRE_PLAN = False
+    add = {p.name: p.required for p in command("add").parameters}
+    check("adding asks only for the name and why",
+          add == {"ticker": True, "note": True, "size": False, "unit": False},
+          str(add))
+
+    i = run("add", StubInteraction(1, "Ava"), ticker="AAPL", note="adding")
+    said = i.text()
+    check("the size comes from the plan", "BUY 10 $AAPL" in said, said[:120])
+    check("and it knows which clip this is", "clip 2 of 3" in said, said[:300])
+    check("the target carries over", "400.00" in said, said[:300])
+    check("so does the stop", "320.00" in said, said[:300])
+    check("and so does the horizon", "Swing" in said, said[:300])
+
+
+def test_adding_to_nothing_says_so(tmp: Path) -> None:
+    install(tmp)
+    i = run("add", StubInteraction(1, "Ava"), ticker="TSLA", note="x")
+    check("adding to a position you do not have is refused",
+          "no open plan" in i.text(), i.text()[:160])
+    check("and it says which command opens one",
+          "/buy" in i.text(), i.text()[:160])
 
 
 def test_a_later_clip_does_not_restart_the_count(tmp: Path) -> None:
@@ -795,13 +861,14 @@ def test_a_later_clip_does_not_restart_the_count(tmp: Path) -> None:
     plan, so the count reset and clip three read as clip one, for ever.
     """
     install(tmp)
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10,
-            note="x", full_size=30, clips=3)
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x",
+            size=10.0, unit="quantity", target=400.0, stop=320.0,
+            horizon="swing", full_size=30, clips=3)
     confirm(i)
     paper.fill(paper.pending()[0]["id"], 345.0, by="Jodie")
 
     for expected in (2, 3):
-        i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x")
+        i = run("add", StubInteraction(1, "Ava"), ticker="AAPL", note="x")
         check(f"clip {expected} counts as clip {expected}",
               f"clip {expected} of 3" in i.text(), i.text()[:300])
         confirm(i)
@@ -816,61 +883,39 @@ def test_a_later_clip_does_not_restart_the_count(tmp: Path) -> None:
 def test_a_plan_dies_with_the_position(tmp: Path) -> None:
     """Buying back in later is a new idea, not a continuation of an old one."""
     install(tmp)
-    config.REQUIRE_PLAN = True
-    try:
-        i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10,
-                note="x", stop=320.0, target=400.0, horizon="day")
-        confirm(i)
-        paper.fill(paper.pending()[0]["id"], 345.0, by="Jodie")
-        i = run("close", StubInteraction(1, "Ava"), ticker="AAPL", note="out")
-        confirm(i)
-        paper.fill([e for e in paper.pending()
-                    if e.get("order_type") not in paper.PROTECTIVE][0]["id"],
-                   360.0, by="Jodie")
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x",
+            size=10.0, unit="quantity", target=400.0, stop=320.0, horizon="day")
+    confirm(i)
+    paper.fill(paper.pending()[0]["id"], 345.0, by="Jodie")
+    i = run("close", StubInteraction(1, "Ava"), ticker="AAPL", note="out")
+    confirm(i)
+    paper.fill([e for e in paper.pending()
+                if e.get("order_type") not in paper.PROTECTIVE][0]["id"],
+               360.0, by="Jodie")
 
-        i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10,
-                note="back in")
-        check("buying back in asks for a plan again",
-              "needs a plan" in i.text(), i.text()[:160])
-    finally:
-        config.REQUIRE_PLAN = False
+    i = run("add", StubInteraction(1, "Ava"), ticker="AAPL", note="back in")
+    check("the plan goes when the position does",
+          "no open plan" in i.text(), i.text()[:160])
 
 
-def test_the_size_cannot_be_read_two_ways(tmp: Path) -> None:
-    """
-    "25,000 SoFi" was read as 25,000 units, which is £250 a point, against
-    the £23 a point actually placed. Eleven times over, off a number that
-    looked perfectly ordinary. The size now has to be said unambiguously.
-    """
+def test_a_size_that_cannot_be_priced(tmp: Path) -> None:
+    """A stake needs a price to become a size; units do not."""
     print("\nsaying how big")
     install(tmp)
+    plan = dict(target=999_999.0, stop=0.01, horizon="swing", note="x")
 
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x", stake=2.0)
-    check("a stake sizes the trade", "BUY 200 $AAPL" in i.text(), i.text()[:120])
-
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x", pounds=3450.0)
-    check("so does a pound amount", "BUY 10 $AAPL" in i.text(), i.text()[:120])
-
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x", quantity=10)
-    check("so does a unit count", "BUY 10 $AAPL" in i.text(), i.text()[:120])
-
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x")
-    check("and saying nothing is refused rather than guessed",
-          "Say how big" in i.text(), i.text()[:120])
-    check("nothing is queued from it", paper.pending() == [])
-
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x",
-            stake=2.0, pounds=3450.0)
-    check("two ways at once is refused too",
-          "once" in i.text(), i.text()[:120])
-
-    i = run("buy", StubInteraction(1, "Ava"), ticker="NOSUCH", note="x", stake=2.0)
+    i = run("buy", StubInteraction(1, "Ava"), ticker="NOSUCH", size=2.0,
+            unit="stake", **plan)
     check("a stake on something unpriceable says why",
-          "cannot be turned into a size" in i.text(), i.text()[:160])
+          "cannot be turned into a size" in i.text(), i.text()[:180])
+    check("and suggests the one that needs no price",
+          "quantity" in i.text(), i.text()[:180])
 
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x", pounds=1.0)
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", size=1.0,
+            unit="pounds", **plan)
     check("an amount too small for one unit says so",
-          "less than one unit" in i.text(), i.text()[:160])
+          "less than one unit" in i.text(), i.text()[:180])
+    check("nothing is queued from either", paper.pending() == [])
 
 
 def test_a_buy_has_to_say_why(tmp: Path) -> None:
@@ -895,7 +940,7 @@ def test_a_buy_has_to_say_why(tmp: Path) -> None:
 
     # A slash is a valid answer. Saying nothing should cost a keystroke, not
     # be impossible, and choosing to is itself worth having in the log.
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=1, note="/")
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", size=1, note="/", unit="quantity")
     press(i, "Request it")
     queued = paper.pending()
     check("a bare slash is accepted as an answer",
@@ -911,8 +956,8 @@ def test_horizon_is_part_of_the_plan(tmp: Path) -> None:
     print("\nhow long a trade was meant to last")
     install(tmp)
 
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10,
-            stop=320.0, horizon="day", note="test")
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", size=10,
+            stop=320.0, horizon="day", note="test", unit="quantity", target=999999.0)
     check("the horizon is shown back before confirming",
           "Day trade" in i.text(), i.text()[:200])
     press(i, "Request it")
@@ -982,8 +1027,8 @@ def test_building_a_position_in_clips(tmp: Path) -> None:
     print("\nbuilding a position in clips")
     install(tmp)
 
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10,
-            full_size=30, clips=3, note="test")
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", size=10,
+            full_size=30, clips=3, note="test", unit="quantity")
     said = i.text()
     check("it says which clip this is", "clip 1 of 3" in said, said[:400])
     check("and how far through the size it gets you",
@@ -993,14 +1038,14 @@ def test_building_a_position_in_clips(tmp: Path) -> None:
     paper.fill(paper.pending()[0]["id"], 345.0, by="Jodie")
 
     # The second tranche knows what it is part of without restating it.
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10, note="test")
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", size=10, note="test", unit="quantity")
     said = i.text()
     check("the next clip remembers the plan", "clip 2 of 3" in said, said[:400])
     check("and counts what is already built", "20 of 30" in said, said[:400])
 
     press(i, "Request it")
     paper.fill(paper.pending()[0]["id"], 345.0, by="Jodie")
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10, note="test")
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", size=10, note="test", unit="quantity")
     check("the last one says it finishes the job",
           "completes it" in i.text(), i.text()[:400])
 
@@ -1011,30 +1056,30 @@ def test_scaling_in_is_not_a_double_tap(tmp: Path) -> None:
     for the accidental repeat, and must not block the deliberate one.
     """
     install(tmp)
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10,
-            full_size=30, clips=3, note="test")
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", size=10,
+            full_size=30, clips=3, note="test", unit="quantity")
     press(i, "Request it")
     paper.fill(paper.pending()[0]["id"], 345.0, by="Jodie")
 
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10, note="test")
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", size=10, note="test", unit="quantity")
     check("the next clip is not refused as a repeat",
           "double-tap" not in i.text(), i.text()[:200])
 
     # Without a build plan the guard still does its job.
     install(tmp)
-    i = run("buy", StubInteraction(2, "Ben"), ticker="MSFT", quantity=2, note="test")
+    i = run("buy", StubInteraction(2, "Ben"), ticker="MSFT", size=2, note="test", unit="quantity")
     press(i, "Request it")
-    i = run("buy", StubInteraction(2, "Ben"), ticker="MSFT", quantity=2, note="test")
+    i = run("buy", StubInteraction(2, "Ben"), ticker="MSFT", size=2, note="test", unit="quantity")
     check("an unplanned repeat is still caught",
           "double-tap" in i.text(), i.text()[:200])
 
     # And once the build is finished the exemption goes away with it.
     install(tmp)
-    i = run("buy", StubInteraction(3, "Cat"), ticker="TSLA", quantity=10,
-            full_size=10, clips=1, note="test")
+    i = run("buy", StubInteraction(3, "Cat"), ticker="TSLA", size=10,
+            full_size=10, clips=1, note="test", unit="quantity")
     press(i, "Request it")
     paper.fill(paper.pending()[0]["id"], 420.0, by="Jodie")
-    i = run("buy", StubInteraction(3, "Cat"), ticker="TSLA", quantity=10, note="test")
+    i = run("buy", StubInteraction(3, "Cat"), ticker="TSLA", size=10, note="test", unit="quantity")
     check("a finished build stops exempting repeats",
           "double-tap" in i.text(), i.text()[:200])
 
@@ -1061,7 +1106,7 @@ def test_going_past_the_full_size_is_said(tmp: Path) -> None:
     e = paper.request(user_id=1, user_name="Ava", ticker="AAPL", side="BUY",
                       quantity=10, request_price=345.0, full_size=15, clips=2)
     paper.fill(e["id"], 345.0, by="Jodie")
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", quantity=10, note="test")
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", size=10, note="test", unit="quantity")
     check("overshooting the intended size is pointed out",
           "past the full size" in i.text(), i.text()[:400])
 
@@ -1182,7 +1227,7 @@ def test_an_unusually_large_trade(tmp: Path) -> None:
     original = config.MAX_ORDER_USD
     config.MAX_ORDER_USD = 500.0
     try:
-        i = run("buy", StubInteraction(), ticker="AAPL", quantity=10, note="test")
+        i = run("buy", StubInteraction(), ticker="AAPL", size=10, note="test", unit="quantity")
         said = i.text()
         check("an outsized trade is still offered", bool(i.views),
               "no confirmation was shown")
@@ -1209,7 +1254,7 @@ def test_an_unusually_large_trade(tmp: Path) -> None:
 def test_an_ordinary_trade_is_quiet(tmp: Path) -> None:
     print("\nan ordinary trade")
     install(tmp)
-    i = run("buy", StubInteraction(), ticker="AAPL", quantity=10, note="test")
+    i = run("buy", StubInteraction(), ticker="AAPL", size=10, note="test", unit="quantity")
     said   = i.text()
     labels = [c.label for c in i.views[-1].children]
     check("a normal trade says nothing about caps",
@@ -1225,7 +1270,7 @@ def test_shorting_through_commands(tmp: Path) -> None:
     original = config.ALLOW_SHORTS
     config.ALLOW_SHORTS = True
     try:
-        i = run("sell", StubInteraction(1, "Alice"), ticker="TSLA", quantity=10, note="test")
+        i = run("sell", StubInteraction(1, "Alice"), ticker="TSLA", size=10, note="test", unit="quantity")
         check("a naked sell is allowed", bool(i.views), i.text())
         check("the dialog warns it opens a short",
               "Read this twice" in i.text() and "short" in i.text(), i.text())
@@ -1238,7 +1283,7 @@ def test_shorting_through_commands(tmp: Path) -> None:
         check("/portfolio shows it as a short", "short" in i.text(), i.text())
 
         config.ALLOW_SHORTS = False
-        i = run("sell", StubInteraction(1, "Alice"), ticker="NVDA", quantity=1, note="test")
+        i = run("sell", StubInteraction(1, "Alice"), ticker="NVDA", size=1, note="test", unit="quantity")
         check("with shorts off it is refused", "shorting is off" in i.text(), i.text())
     finally:
         config.ALLOW_SHORTS = original
@@ -1270,13 +1315,13 @@ def test_review_command(tmp: Path) -> None:
                 e["filled_at"] = (now - timedelta(days=30)).isoformat()
         paper.save(data)
 
-    i = run("sell", StubInteraction(1, "Alice"), ticker="AAPL", quantity=10,
-            note="target hit")
+    i = run("sell", StubInteraction(1, "Alice"), ticker="AAPL", size=10,
+            note="target hit", unit="quantity")
     press(i, "Request it")
     fill(waiting(1), 415.0)
 
-    i = run("sell", StubInteraction(1, "Alice"), ticker="MSFT", quantity=10,
-            note="cut it late")
+    i = run("sell", StubInteraction(1, "Alice"), ticker="MSFT", size=10,
+            note="cut it late", unit="quantity")
     press(i, "Request it")
     fill(waiting(1), 460.0)
 
@@ -1320,7 +1365,9 @@ def test_admin_and_channel(tmp: Path) -> None:
     install(tmp)
 
     i = StubInteraction(1, "Alice", channel_id=123)
-    asyncio.run(command("buy").callback(i, ticker="AAPL", quantity=1, note="test"))
+    asyncio.run(command("buy").callback(i, ticker="AAPL", size=1.0, unit="quantity",
+                                          note="test", target=999_999.0,
+                                          stop=0.01, horizon="swing"))
     check("/buy in the wrong channel is refused", "own trading channel" in i.text())
     i = StubInteraction(1, "Alice", channel_id=123)
     asyncio.run(command("status").callback(i))
@@ -1329,7 +1376,7 @@ def test_admin_and_channel(tmp: Path) -> None:
     i = run("halt", StubInteraction(1, "Admin"))
     check("/halt reports the halt", "halted" in i.text().lower(), i.text())
 
-    i = run("buy", StubInteraction(1, "Admin"), ticker="AAPL", quantity=1, note="test")
+    i = run("buy", StubInteraction(1, "Admin"), ticker="AAPL", size=1, note="test", unit="quantity")
     check("/buy is refused while halted", "halted" in i.text().lower(), i.text())
     i = run("portfolio", StubInteraction(1, "Admin"))
     check("reading still works while halted", bool(i.embeds))
@@ -1360,7 +1407,7 @@ def test_autocomplete(tmp: Path) -> None:
 
     fill(request(1, "Alice", "AAPL", 10), 345.0)
     fill(request(1, "Alice", "MSFT", 1), 530.0)
-    i = run("sell", StubInteraction(1, "Alice"), ticker="MSFT", quantity=1, note="test")
+    i = run("sell", StubInteraction(1, "Alice"), ticker="MSFT", size=1, note="test", unit="quantity")
     press(i, "Request it")
     fill(waiting(1), 535.0)
     queued = request(1, "Alice", "NVDA", 2)
@@ -1733,7 +1780,7 @@ def test_dialogs_expire_visibly(tmp: Path) -> None:
     print("\nexpired dialogs")
     install(tmp)
 
-    i = run("buy", StubInteraction(1, "Alice"), ticker="AAPL", quantity=1, note="test")
+    i = run("buy", StubInteraction(1, "Alice"), ticker="AAPL", size=1, note="test", unit="quantity")
     view = i.views[-1]
     check("the dialog knows its own message", view.message is not None)
 
@@ -1820,7 +1867,7 @@ def test_copy_and_periods(tmp: Path) -> None:
 
     # A record-taking fill is marked as it happens.
     fill(request(1, "Alice", "AAPL", 10, note="first"), 345.0)
-    i = run("sell", StubInteraction(1, "Alice"), ticker="AAPL", quantity=10, note="test")
+    i = run("sell", StubInteraction(1, "Alice"), ticker="AAPL", size=10, note="test", unit="quantity")
     press(i, "Request it")
     out = fill(waiting(1), 400.0)
     check("a record-taking fill says so", "New record" in out.text(), out.text())
@@ -1992,7 +2039,7 @@ def test_queue_commitment_is_visible(tmp: Path) -> None:
     original = config.MAX_ORDER_USD
     config.MAX_ORDER_USD = 10**9
     try:
-        i = run("buy", StubInteraction(2, "Bob"), ticker="MSFT", quantity=1000, note="test")
+        i = run("buy", StubInteraction(2, "Bob"), ticker="MSFT", size=1000, note="test", unit="quantity")
         check("an unaffordable request is refused", not i.views, i.text())
         check("the refusal explains what is left",
               "The book holds" in i.text(), i.text())
@@ -2054,11 +2101,13 @@ if __name__ == "__main__":
         test_lifecycle(root)
         test_a_trailing_stop_protects_a_short(root)
         test_a_trailing_stop_still_protects_a_long(root)
-        test_opening_a_position_needs_a_plan(root)
-        test_adding_to_a_position_carries_the_plan(root)
+        test_opening_asks_for_the_plan_outright(root)
+        test_each_unit_sizes_correctly(root)
+        test_adding_carries_the_plan(root)
+        test_adding_to_nothing_says_so(root)
         test_a_later_clip_does_not_restart_the_count(root)
         test_a_plan_dies_with_the_position(root)
-        test_the_size_cannot_be_read_two_ways(root)
+        test_a_size_that_cannot_be_priced(root)
         test_a_buy_has_to_say_why(root)
         test_horizon_is_part_of_the_plan(root)
         test_overrunning_a_horizon_is_noticed(root)

@@ -475,8 +475,8 @@ def test_every_typed_price_crosses_once() -> None:
         T = _spread_bet_book(tmp)
         try:
             i = T.run("buy", T.StubInteraction(1, "Ava"), ticker="BP.L",
-                      quantity=100, note="x", limit=615.0, target=650.0,
-                      stop=600.0)
+                      size=100, note="x", limit=615.0, target=650.0,
+                      stop=600.0, unit="quantity", horizon="swing")
             T.press(i, next(c.label for c in i.views[-1].children
                             if c.label != "Cancel"))
             e = paper.pending()[0]
