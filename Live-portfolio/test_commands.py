@@ -190,7 +190,8 @@ def run(name: str, interaction: StubInteraction, **kwargs) -> StubInteraction:
         if "size" not in kwargs:
             kwargs.setdefault("size", 1.0)
     if name == "buy":
-        for field, blank in (("target", None), ("stop", None), ("horizon", "")):
+        for field, blank in (("target", None), ("stop", None),
+                             ("horizon", ""), ("portion", None)):
             kwargs.setdefault(field, blank)
     asyncio.run(command(name).callback(interaction, **kwargs))
     for embed in interaction.embeds:
@@ -259,6 +260,7 @@ def request(user_id, name, ticker, qty, side="buy", **kw) -> int:
         kw.setdefault("target", None)
         kw.setdefault("stop", None)
         kw.setdefault("horizon", "")
+        kw.setdefault("portion", None)
     i = run(side, StubInteraction(user_id, name), ticker=ticker, size=qty, **kw)
     confirm(i)
     return waiting(user_id)
@@ -780,7 +782,7 @@ def test_opening_asks_for_the_plan_outright(tmp: Path) -> None:
     else:
         check("everything a trade needs is asked for outright", True)
 
-    for field in ("limit", "full_size", "clips"):
+    for field in ("limit",):
         if buy.get(field):
             check("and nothing else is", False, f"{field} is required")
             break
@@ -828,19 +830,19 @@ def test_adding_carries_the_plan(tmp: Path) -> None:
     install(tmp)
     i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="earnings",
             size=10.0, unit="quantity", target=400.0, stop=320.0,
-            horizon="swing", full_size=30, clips=3)
+            horizon="swing", portion=33.0)
     confirm(i)
     paper.fill(paper.pending()[0]["id"], 345.0, by="Jodie")
 
     add = {p.name: p.required for p in command("add").parameters}
     check("adding asks only for the name and why",
-          add == {"ticker": True, "note": True, "size": False, "unit": False},
-          str(add))
+          {k for k, v in add.items() if v} == {"ticker", "note"}, str(add))
 
     i = run("add", StubInteraction(1, "Ava"), ticker="AAPL", note="adding")
     said = i.text()
     check("the size comes from the plan", "BUY 10 $AAPL" in said, said[:120])
-    check("and it knows which clip this is", "clip 2 of 3" in said, said[:300])
+    check("and it knows how far in that puts you",
+          "66% of a full position" in said, said[:300])
     check("the target carries over", "400.00" in said, said[:300])
     check("so does the stop", "320.00" in said, said[:300])
     check("and so does the horizon", "Swing" in said, said[:300])
@@ -855,29 +857,31 @@ def test_adding_to_nothing_says_so(tmp: Path) -> None:
           "/buy" in i.text(), i.text()[:160])
 
 
-def test_a_later_clip_does_not_restart_the_count(tmp: Path) -> None:
+def test_each_tranche_adds_to_the_last(tmp: Path) -> None:
     """
-    Carrying the full size onto each clip made every one look like a fresh
-    plan, so the count reset and clip three read as clip one, for ever.
+    Shares add up. They are what each trade is, not what the position is, so
+    carrying one forward onto the next would have every tranche claim the
+    share the first one had and the total would never move.
     """
     install(tmp)
     i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x",
-            size=10.0, unit="quantity", target=400.0, stop=320.0,
-            horizon="swing", full_size=30, clips=3)
+            size=10.0, unit="quantity", portion=25.0, target=400.0,
+            stop=320.0, horizon="swing")
     confirm(i)
     paper.fill(paper.pending()[0]["id"], 345.0, by="Jodie")
 
-    for expected in (2, 3):
+    for expected in (50, 75, 100):
         i = run("add", StubInteraction(1, "Ava"), ticker="AAPL", note="x")
-        check(f"clip {expected} counts as clip {expected}",
-              f"clip {expected} of 3" in i.text(), i.text()[:300])
+        check(f"the next one reaches {expected}%",
+              f"{expected}% of a full position" in i.text(), i.text()[:300])
         confirm(i)
         paper.fill(paper.pending()[0]["id"], 345.0, by="Jodie")
 
     plan = paper.build_plan(1, "AAPL")
-    check("and the build finishes at the size that was planned",
-          plan["built"] == 30.0 and plan["complete"],
-          str({k: plan[k] for k in ("built", "full", "complete")}))
+    check("and four quarters is a full position",
+          plan["built"] == 100.0 and plan["complete"],
+          str({k: plan[k] for k in ("built", "trades", "complete")}))
+    check("over four trades", plan["trades"] == 4, str(plan["trades"]))
 
 
 def test_a_plan_dies_with_the_position(tmp: Path) -> None:
@@ -1023,64 +1027,76 @@ def test_closing_early_is_not_a_failure(tmp: Path) -> None:
           paper.horizon_verdict("position", 900.0) == "as planned")
 
 
-def test_building_a_position_in_clips(tmp: Path) -> None:
-    print("\nbuilding a position in clips")
+def test_building_a_position_in_shares(tmp: Path) -> None:
+    """
+    A share of a full position rather than a share count and a number of
+    goes. "A third in" is how people talk about it, and it needs no decision
+    about the final size before the first trade is on.
+    """
+    print("\nbuilding a position")
     install(tmp)
 
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", size=10,
-            full_size=30, clips=3, note="test", unit="quantity")
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x",
+            size=10.0, unit="quantity", portion=33.0)
     said = i.text()
-    check("it says which clip this is", "clip 1 of 3" in said, said[:400])
-    check("and how far through the size it gets you",
-          "10 of 30" in said, said[:400])
-    check("and what is left to add", "20 still to add" in said, said[:400])
-    press(i, "Request it")
+    check("it says what share this is", "this is **33%**" in said, said[:300])
+    check("and where that leaves the position",
+          "33% of a full position" in said, said[:300])
+    check("and what is left", "67% still to add" in said, said[:300])
+    confirm(i)
     paper.fill(paper.pending()[0]["id"], 345.0, by="Jodie")
 
-    # The second tranche knows what it is part of without restating it.
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", size=10, note="test", unit="quantity")
-    said = i.text()
-    check("the next clip remembers the plan", "clip 2 of 3" in said, said[:400])
-    check("and counts what is already built", "20 of 30" in said, said[:400])
-
-    press(i, "Request it")
+    i = run("add", StubInteraction(1, "Ava"), ticker="AAPL", note="x")
+    check("adding another takes it to two thirds",
+          "66% of a full position" in i.text(), i.text()[:300])
+    check("at the same size as the first",
+          "BUY 10 $AAPL" in i.text(), i.text()[:120])
+    confirm(i)
     paper.fill(paper.pending()[0]["id"], 345.0, by="Jodie")
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", size=10, note="test", unit="quantity")
-    check("the last one says it finishes the job",
-          "completes it" in i.text(), i.text()[:400])
+
+    i = run("add", StubInteraction(1, "Ava"), ticker="AAPL", note="x")
+    check("and the third fills it, despite three thirds being 99",
+          "this fills it" in i.text(), i.text()[:300])
+
+
+def test_a_full_position_stops_offering_more(tmp: Path) -> None:
+    install(tmp)
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x",
+            size=10.0, unit="quantity", portion=100.0)
+    confirm(i)
+    paper.fill(paper.pending()[0]["id"], 345.0, by="Jodie")
+
+    i = run("add", StubInteraction(1, "Ava"), ticker="AAPL", note="x")
+    check("adding to a full position says it is full",
+          "already at **100%**" in i.text(), i.text()[:200])
+    check("and says how to go over deliberately",
+          "Give a `size`" in i.text(), i.text()[:240])
+
+    i = run("add", StubInteraction(1, "Ava"), ticker="AAPL", note="going over",
+            size=5.0, unit="quantity", portion=25.0)
+    check("an explicit size does go over",
+          "25% past full" in i.text(), i.text()[:300])
 
 
 def test_scaling_in_is_not_a_double_tap(tmp: Path) -> None:
     """
-    Three clips of ten is three identical orders. The double-tap guard exists
-    for the accidental repeat, and must not block the deliberate one.
+    Adding the same size again is deliberate. The double-tap guard exists for
+    the accidental repeat and must not block it.
     """
     install(tmp)
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", size=10,
-            full_size=30, clips=3, note="test", unit="quantity")
-    press(i, "Request it")
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x",
+            size=10.0, unit="quantity", portion=33.0)
+    confirm(i)
     paper.fill(paper.pending()[0]["id"], 345.0, by="Jodie")
-
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", size=10, note="test", unit="quantity")
-    check("the next clip is not refused as a repeat",
+    i = run("add", StubInteraction(1, "Ava"), ticker="AAPL", note="x")
+    check("the next tranche is not refused as a repeat",
           "double-tap" not in i.text(), i.text()[:200])
 
-    # Without a build plan the guard still does its job.
     install(tmp)
-    i = run("buy", StubInteraction(2, "Ben"), ticker="MSFT", size=2, note="test", unit="quantity")
-    press(i, "Request it")
-    i = run("buy", StubInteraction(2, "Ben"), ticker="MSFT", size=2, note="test", unit="quantity")
+    i = run("buy", StubInteraction(2, "Ben"), ticker="MSFT", note="x", size=2.0)
+    confirm(i)
+    i = run("buy", StubInteraction(2, "Ben"), ticker="MSFT", note="x", size=2.0)
     check("an unplanned repeat is still caught",
-          "double-tap" in i.text(), i.text()[:200])
-
-    # And once the build is finished the exemption goes away with it.
-    install(tmp)
-    i = run("buy", StubInteraction(3, "Cat"), ticker="TSLA", size=10,
-            full_size=10, clips=1, note="test", unit="quantity")
-    press(i, "Request it")
-    paper.fill(paper.pending()[0]["id"], 420.0, by="Jodie")
-    i = run("buy", StubInteraction(3, "Cat"), ticker="TSLA", size=10, note="test", unit="quantity")
-    check("a finished build stops exempting repeats",
           "double-tap" in i.text(), i.text()[:200])
 
 
@@ -1088,7 +1104,7 @@ def test_the_plan_is_per_person_not_per_book(tmp: Path) -> None:
     """The book is shared; an intention is not."""
     install(tmp)
     e = paper.request(user_id=1, user_name="Ava", ticker="AAPL", side="BUY",
-                      quantity=10, request_price=345.0, full_size=30, clips=3)
+                      quantity=10, request_price=345.0, portion=33.0)
     paper.fill(e["id"], 345.0, by="Jodie")
     e = paper.request(user_id=2, user_name="Ben", ticker="AAPL", side="BUY",
                       quantity=10, request_price=345.0)
@@ -1096,31 +1112,40 @@ def test_the_plan_is_per_person_not_per_book(tmp: Path) -> None:
 
     mine = paper.build_plan(1, "AAPL")
     check("somebody else buying the same name does not advance your plan",
-          mine["built"] == 10.0, str(mine))
+          mine["built"] == 33.0, str(mine))
     check("and they have no plan of their own",
           paper.build_plan(2, "AAPL") is None)
 
 
-def test_going_past_the_full_size_is_said(tmp: Path) -> None:
+def test_going_past_a_full_position_is_said(tmp: Path) -> None:
+    """Allowed, but not quietly."""
     install(tmp)
     e = paper.request(user_id=1, user_name="Ava", ticker="AAPL", side="BUY",
-                      quantity=10, request_price=345.0, full_size=15, clips=2)
+                      quantity=10, request_price=345.0, portion=50.0)
     paper.fill(e["id"], 345.0, by="Jodie")
-    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", size=10, note="test", unit="quantity")
-    check("overshooting the intended size is pointed out",
-          "past the full size" in i.text(), i.text()[:400])
+
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", size=10,
+            note="test", unit="quantity", portion=50.0)
+    check("a second half finishes the position",
+          "this fills it" in i.text(), i.text()[:300])
+
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", size=15,
+            note="test", unit="quantity", portion=75.0)
+    check("more than that is called out",
+          "25% past full" in i.text(), i.text()[:300])
 
 
 def test_an_unfinished_build_is_reported(tmp: Path) -> None:
     install(tmp)
     e = paper.request(user_id=1, user_name="Ava", ticker="AAPL", side="BUY",
-                      quantity=10, request_price=345.0, full_size=30, clips=3)
+                      quantity=10, request_price=345.0, portion=33.0)
     paper.fill(e["id"], 345.0, by="Jodie")
     i = run("review", StubInteraction(1, "Ava"), member=StubUser(1, "Ava"))
     said = i.text()
     check("a half-built position shows up in the review",
           "Started building, not finished" in said, said[:400])
-    check("with what never got added", "20 never added" in said, said[:500])
+    check("saying how far it got", "33%" in said, said[:500])
+    check("and how much never went on", "67% never went on" in said, said[:500])
 
 
 def test_stale_requests_come_off_by_themselves(tmp: Path) -> None:
@@ -1367,7 +1392,8 @@ def test_admin_and_channel(tmp: Path) -> None:
     i = StubInteraction(1, "Alice", channel_id=123)
     asyncio.run(command("buy").callback(i, ticker="AAPL", size=1.0, unit="quantity",
                                           note="test", target=999_999.0,
-                                          stop=0.01, horizon="swing"))
+                                          stop=0.01, horizon="swing",
+                                          portion=None))
     check("/buy in the wrong channel is refused", "own trading channel" in i.text())
     i = StubInteraction(1, "Alice", channel_id=123)
     asyncio.run(command("status").callback(i))
@@ -2105,17 +2131,18 @@ if __name__ == "__main__":
         test_each_unit_sizes_correctly(root)
         test_adding_carries_the_plan(root)
         test_adding_to_nothing_says_so(root)
-        test_a_later_clip_does_not_restart_the_count(root)
+        test_each_tranche_adds_to_the_last(root)
         test_a_plan_dies_with_the_position(root)
         test_a_size_that_cannot_be_priced(root)
         test_a_buy_has_to_say_why(root)
         test_horizon_is_part_of_the_plan(root)
         test_overrunning_a_horizon_is_noticed(root)
         test_closing_early_is_not_a_failure(root)
-        test_building_a_position_in_clips(root)
+        test_building_a_position_in_shares(root)
+        test_a_full_position_stops_offering_more(root)
         test_scaling_in_is_not_a_double_tap(root)
         test_the_plan_is_per_person_not_per_book(root)
-        test_going_past_the_full_size_is_said(root)
+        test_going_past_a_full_position_is_said(root)
         test_an_unfinished_build_is_reported(root)
         test_stale_requests_come_off_by_themselves(root)
         test_a_stop_waiting_to_be_placed_never_expires(root)

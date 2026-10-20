@@ -610,7 +610,7 @@ class ConfirmRequest(ExpiringView):
 
     def __init__(self, *, user_id, user_name, ticker, side, quantity,
                  limit, target, stop, note, request_price, currency="",
-                 horizon="", full_size=None, clips=None, stake=None,
+                 horizon="", portion=None, stake=None,
                  confirm_label=""):
         super().__init__(timeout=config.CONFIRM_TIMEOUT)
         # An unusually large trade is allowed, but it should not be possible to
@@ -622,7 +622,7 @@ class ConfirmRequest(ExpiringView):
             user_id=user_id, user_name=user_name, ticker=ticker, side=side,
             quantity=quantity, limit=limit, target=target, stop=stop,
             note=note, request_price=request_price, currency=currency,
-            horizon=horizon, full_size=full_size, clips=clips, stake=stake,
+            horizon=horizon, portion=portion, stake=stake,
         )
         self.user_id = user_id
         self.done    = False
@@ -764,11 +764,14 @@ async def _resolve_size(ticker: str, size: float | None, unit: str,
         return None, "A size has to be above zero."
 
     if size is None:
-        # Adding to something already being built needs no size: the plan
-        # already said how big it gets and in how many goes, so the next one
-        # is simply what is left over the clips still to take.
-        if plan and plan.get("next_clip"):
-            return float(plan["next_clip"]), ""
+        # Adding to a position needs no size. The share each trade was takes
+        # the place of a clip count: another one of the same, or whatever is
+        # left if that would take it past a full position.
+        if plan and plan.get("portion") and plan.get("left", 0) > 0:
+            share  = min(float(plan["portion"]), float(plan["left"]))
+            opened = plan.get("opening_size") or 0.0
+            if opened:
+                return float(round(opened * share / float(plan["portion"]))), ""
         return None, ("Say how big, and in what: a `size` and a `unit`.")
 
     if quantity:
@@ -799,8 +802,8 @@ async def _resolve_size(ticker: str, size: float | None, unit: str,
 async def _assess(user_id: int, ticker: str, side: str, quantity: float,
                   limit: float | None, target: float | None,
                   stop: float | None, horizon: str = "",
-                  full_size: float | None = None,
-                  clips: int | None = None) -> tuple[object, "discord.Embed", dict]:
+                  portion: float | None = None
+                  ) -> tuple[object, "discord.Embed", dict]:
     """
     Price it, check it against the book, and say what it would be.
 
@@ -897,48 +900,25 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
         value = f"{_usd(cash_after)}\n{_share(cash_after, equity)} of the book",
         inline=True)
     embed.add_field(name="Book", value=_usd(equity), inline=True)
-    # Scaling in. Stated once, carried forward, and reported against on every
-    # tranche after it, because "is this the last one" is the question people
-    # actually have in front of them and the one they most often get wrong.
+    # How far in this takes them. Said as a share of a full position, which
+    # is how the size was given and how people talk about it, rather than as
+    # a share count nobody decided on.
     plan = await asyncio.to_thread(paper.build_plan, user_id, ticker)
-    intended = full_size or (plan["full"] if plan else None)
-    if intended:
-        done   = (plan["built"] if plan else 0.0) + decision.quantity
-        used   = (plan["clips_used"] if plan else 0) + 1
-        total  = clips or (plan["clips_planned"] if plan else 1)
-        left   = intended - done
-        line   = (f"**clip {used} of {total}**\n"
-                  f"{done:,.0f} of {intended:,.0f} shares "
-                  f"({_share(done, intended)})")
-        if left > 1e-9:
-            line += f"\n{left:,.0f} still to add"
-        elif left < -1e-9:
-            line += f"\n**{abs(left):,.0f} past the full size**"
+    if portion or plan:
+        share = portion or (plan.get("portion") if plan else None)
+        before = plan["built"] if plan else 0.0
+        after  = before + (share or 0.0)
+        line   = f"**{after:,.0f}% of a full position**"
+        if share:
+            line = f"this is **{share:,.0f}%**\n{line}"
+        slack = config.PORTION_FULL_TOLERANCE
+        if after < 100 - slack:
+            line += f"\n{100 - after:,.0f}% still to add"
+        elif after > 100 + slack:
+            line += f"\n**{after - 100:,.0f}% past full**"
         else:
-            line += "\n**this completes it**"
+            line += "\n**this fills it**"
         embed.add_field(name="Building the position", value=line, inline=True)
-
-    # What to actually put on the ticket. She asked for per point, so it is
-    # worked out here rather than by her, on every request, every time.
-    if config.SPREAD_BET and raw:
-        stake = money.stake_per_point(decision.quantity, market or 0.0, raw, native)
-        line  = f"**{_usd(stake)} per point**"
-        if stake and stake < config.MIN_STAKE_WARN:
-            line += "\n⚠️ may be under IG's minimum for this one"
-        # A quantity on a spread bet is notional: the dollar price is read as
-        # pounds, so 100 units of a US name is a third more exposure than 100
-        # real shares. Shown rather than left to be discovered on a statement.
-        real = None
-        if money.normalise(native)[0] != config.BOOK_CURRENCY:
-            try:
-                rate = money.rate(money.normalise(native)[0], config.BOOK_CURRENCY)
-                real = value / (raw / 100.0 * rate) if raw and rate else None
-            except money.RateError:
-                real = None
-        if real and abs(real - decision.quantity) > decision.quantity * 0.02:
-            line += (f"\n_same money as about {real:,.0f} shares bought "
-                     "outright_")
-        embed.add_field(name="Size on the ticket", value=line, inline=True)
 
     if target or stop or horizon:
         plan = []
@@ -960,7 +940,7 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
     return decision, embed, dict(
         ticker=ticker, side=side, quantity=decision.quantity, limit=limit,
         target=target, stop=stop, request_price=market, currency=native,
-        full_size=full_size, clips=clips,
+        portion=portion,
         stake=(money.stake_per_point(decision.quantity, market or 0.0, raw, native)
                if config.SPREAD_BET and raw else None),
         confirm_label=(f"Yes, {side.lower()} {_usd(value)} of {ticker}"
@@ -971,11 +951,10 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
 async def _propose(interaction: discord.Interaction, ticker: str, side: str,
                    quantity: float, limit: float | None, target: float | None,
                    stop: float | None, note: str, horizon: str = "",
-                   full_size: float | None = None,
-                   clips: int | None = None) -> None:
+                   portion: float | None = None) -> None:
     decision, embed, kw = await _assess(
         interaction.user.id, ticker, side, quantity, limit, target, stop,
-        horizon, full_size, clips)
+        horizon, portion)
     if not decision.ok:
         await interaction.followup.send(embed=embed, ephemeral=True)
         return
@@ -1970,16 +1949,14 @@ async def _size_autocomplete(interaction: discord.Interaction, current: str):
     target="Where you take profit.",
     stop="Where you admit you were wrong.",
     horizon="How long you mean to hold it.",
+    portion="What share of a full position this is. 100 means all of it.",
     limit="Optional — the most you will pay. Omitted means at market.",
-    full_size="Optional — the full position you are building to. Starts a build.",
-    clips="Optional — how many buys to get there. Sets your clip size.",
 )
 @app_commands.choices(horizon=_HORIZON_CHOICES, unit=_UNIT_CHOICES)
 async def slash_buy(interaction: discord.Interaction, ticker: str, note: str,
-                    size: float, unit: str, target: float, stop: float,
-                    horizon: str,
-                    limit: float | None = None,
-                    full_size: int | None = None, clips: int | None = None):
+                    size: float, unit: str, portion: float, target: float,
+                    stop: float, horizon: str,
+                    limit: float | None = None):
     # Required rather than optional, and deliberately not validated beyond
     # being present. The point is not the sentence, it is being made to stop
     # for a second before putting money on something; somebody determined to
@@ -1995,11 +1972,9 @@ async def slash_buy(interaction: discord.Interaction, ticker: str, note: str,
         target    = target    if target    is not None else plan.get("target")
         stop      = stop      if stop      is not None else plan.get("stop")
         horizon   = horizon   or plan.get("horizon") or ""
-        # full_size and clips are deliberately NOT carried onto the entry.
-        # Stating a full size is what marks the start of a build, so copying
-        # it onto every clip makes each one look like a fresh plan and resets
-        # the count: clip three reads as clip one, for ever. The plan is read
-        # back from the entry that stated it instead.
+        # portion is deliberately not inherited: it is what THIS trade is,
+        # not what the position is, and copying it forward would make every
+        # tranche claim the share the first one had.
 
     size, problem = await _resolve_size(ticker, size, unit, plan)
     if problem:
@@ -2022,7 +1997,7 @@ async def slash_buy(interaction: discord.Interaction, ticker: str, note: str,
         return
 
     await _propose(interaction, ticker, "BUY", size, limit, target,
-                   stop, note, horizon, full_size, clips)
+                   stop, note, horizon, portion)
 
 
 @client.tree.command(
@@ -2031,13 +2006,16 @@ async def slash_buy(interaction: discord.Interaction, ticker: str, note: str,
 @app_commands.describe(
     ticker="Which position to add to",
     note="Why you are adding.",
-    size="Optional — leave it out and it takes the next clip of your plan.",
+    size="Optional — leave it out and it adds the same share again.",
     unit="What the size is in, if you gave one.",
+    portion="Optional — what share of a full position this adds. Defaults to "
+            "the same as last time.",
 )
 @app_commands.choices(unit=_UNIT_CHOICES)
 @app_commands.autocomplete(ticker=_held_autocomplete)
 async def slash_add(interaction: discord.Interaction, ticker: str, note: str,
-                    size: float | None = None, unit: str = "quantity"):
+                    size: float | None = None, unit: str = "quantity",
+                    portion: float | None = None):
     """
     The short way in for a position that already has a plan.
 
@@ -2059,17 +2037,36 @@ async def slash_add(interaction: discord.Interaction, ticker: str, note: str,
             "horizon while it does.", ephemeral=True)
         return
 
+    if plan.get("complete") and size is None:
+        await interaction.followup.send(
+            f"You are already at **{plan['built']:,.0f}%** of a full position "
+            f"in **${ticker.upper().lstrip('$')}**, so there is no next "
+            "tranche to work out.\n\nGive a `size` if you mean to go past a "
+            "full position deliberately.", ephemeral=True)
+        return
+
     resolved, problem = await _resolve_size(ticker, size, unit, plan)
     if problem:
         await interaction.followup.send(
-            problem + "\n\nOr leave the size out and it takes the next clip "
-            "of what you planned.", ephemeral=True)
+            problem + "\n\nOr leave the size out and it adds the same share "
+            "again, as long as there is room left in the position.",
+            ephemeral=True)
         return
 
     side = plan.get("side") or "BUY"
+    # An inferred share is capped at the room left, so repeating "another
+    # third" cannot walk past a full position by itself. One given on purpose
+    # is not capped: going over deliberately is allowed, and saying so is the
+    # job of the confirmation rather than of this.
+    if portion:
+        share = float(portion)
+    else:
+        share = plan.get("portion")
+        if share and plan.get("left") is not None:
+            share = min(float(share), max(0.0, float(plan["left"]))) or None
     await _propose(interaction, ticker, side, resolved, None,
                    plan.get("target"), plan.get("stop"), note,
-                   plan.get("horizon") or "", None, None)
+                   plan.get("horizon") or "", share)
 
 
 @client.tree.command(name="sell", description="Request a sell — no price, she fills it")
@@ -2082,8 +2079,7 @@ async def slash_add(interaction: discord.Interaction, ticker: str, note: str,
     target="Optional — where you take profit, if this opens a short.",
     stop="Optional — where you cut, if this opens a short.",
     horizon="Optional — how long you mean to hold it. /review checks.",
-    full_size="Optional — the full position you are building to, in shares.",
-    clips="Optional — how many buys you mean to take to get there.",
+    portion="Optional — what share of a full position this is.",
 )
 @app_commands.choices(horizon=_HORIZON_CHOICES, unit=_UNIT_CHOICES)
 @app_commands.autocomplete(ticker=_held_autocomplete)
@@ -2091,20 +2087,19 @@ async def slash_sell(interaction: discord.Interaction, ticker: str, note: str,
                      size: float, unit: str,
                      limit: float | None = None, target: float | None = None,
                      stop: float | None = None, horizon: str = "",
-                     full_size: int | None = None, clips: int | None = None):
+                     portion: float | None = None):
     if not await _gate(interaction, need="trade"):
         return
     await interaction.response.defer()
     # A sell inherits a plan the same way, which matters for a short being
-    # built in clips. Closing one does not need a plan of its own: it is the
+    # built in tranches. Closing one needs no plan of its own: it is the
     # end of a plan rather than the start of one.
     plan = await asyncio.to_thread(paper.open_plan, interaction.user.id, ticker)
     if plan and plan.get("side") == "SELL":
         target    = target    if target    is not None else plan.get("target")
         stop      = stop      if stop      is not None else plan.get("stop")
         horizon   = horizon   or plan.get("horizon") or ""
-        # See the note in /buy: a stated full size is what starts a build, so
-        # it must not be copied onto the clips that follow it.
+        # See the note in /buy: the share is this trade's, not the position's.
 
     size, problem = await _resolve_size(
         ticker, size, unit,
@@ -2113,7 +2108,7 @@ async def slash_sell(interaction: discord.Interaction, ticker: str, note: str,
         await interaction.followup.send(problem, ephemeral=True)
         return
     await _propose(interaction, ticker, "SELL", size, limit, target,
-                   stop, note, horizon, full_size, clips)
+                   stop, note, horizon, portion)
 
 
 @client.tree.command(name="close", description="Request closing your whole position")
@@ -3667,15 +3662,15 @@ def _review_building(embed, user_id) -> None:
     data  = paper.load()
     seen  = {e["ticker"] for e in data["entries"]
              if e.get("kind", "TRADE") == "TRADE"
-             and str(e["user_id"]) == str(user_id) and e.get("full_size")}
+             and str(e["user_id"]) == str(user_id) and e.get("portion")}
     rows  = []
     for ticker in sorted(seen):
         plan = paper.build_plan(user_id, ticker, data)
         if not plan or plan["complete"]:
             continue
-        rows.append(f"`{ticker:<6}` {plan['built']:,.0f} of {plan['full']:,.0f} "
-                    f"· clip {plan['clips_used']} of {plan['clips_planned']} "
-                    f"· {plan['left']:,.0f} never added")
+        rows.append(f"`{ticker:<6}` got to **{plan['built']:,.0f}%** of a "
+                    f"full position over {plan['trades']} trade(s) · the last "
+                    f"{plan['left']:,.0f}% never went on")
     if rows:
         embed.add_field(
             name  = "Started building, not finished",

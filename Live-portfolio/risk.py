@@ -217,9 +217,9 @@ def check_request(
             )
 
     # Scaling in is the one case where an identical repeat is deliberate: a
-    # build stated as three clips of ten is three identical orders, and
-    # refusing the second as a double-tap would block the exact thing the
-    # person said they were going to do.
+    # position built in thirds is three identical orders, and refusing the
+    # second as a double-tap would block the exact thing the person said they
+    # were going to do.
     building = paper.build_plan(user_id, ticker)
     scaling  = bool(building and not building["complete"]
                     and building["side"] == side)

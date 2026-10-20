@@ -355,6 +355,10 @@ HORIZONS = {
     "position": ("Position",   None, "weeks or months, no upper bound"),
 }
 
+# How close to a full position counts as full. Thirds are 33 three times,
+# which is 99, and "1% still to add" is not a thing anybody intends to do.
+PORTION_FULL_TOLERANCE = 2.5
+
 # Below this many closed trades, nothing is said about somebody's horizons.
 # Overrunning once is an outcome; overrunning repeatedly is a habit, and only
 # the second is worth raising.

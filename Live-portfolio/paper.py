@@ -641,8 +641,7 @@ def request(
     protects: int | None = None,
     currency: str = "",
     horizon: str = "",
-    full_size: float | None = None,
-    clips: int | None = None,
+    portion: float | None = None,
     stake: float | None = None,
 ) -> dict:
     """
@@ -712,12 +711,11 @@ def request(
             # How long this was meant to last. Part of the plan, like the
             # target and the stop, and checked the same way afterwards.
             "horizon":         horizon if horizon in config.HORIZONS else "",
-            # Scaling in. full_size is how big this is meant to get, in
-            # shares; clips is how many buys it is meant to take. Stated once
-            # and carried forward, so the second and third tranche know what
-            # they are part of.
-            "full_size":       float(full_size) if full_size else None,
-            "clips":           int(clips) if clips else None,
+            # Scaling in, as a share of a full position rather than a share
+            # count and a number of goes. "A third of a full position" is how
+            # people actually think about it, and it needs no decision about
+            # the final size before the first trade is on.
+            "portion":         float(portion) if portion else None,
             "benchmark_price": None,
             "fill_price":      None,
             "filled_at":       None,
@@ -1778,15 +1776,19 @@ def closed_stats(user_id: int | None = None) -> dict:
 def build_plan(user_id: int | str, ticker: str,
                data: dict | None = None) -> dict | None:
     """
-    How far through building a position somebody is.
+    How far into a full position somebody is, as they themselves sized it.
 
-    The book is shared, but an intention is not: if two people buy the same
-    name they are not working on each other's position. So progress is counted
-    against that person's own filled trades in that ticker, from the point the
-    plan was last stated.
+    Each trade says what share of a full position it is, and they add up. No
+    final share count is ever decided, which is the point: "a third in" is
+    what people mean, and it survives the price moving between tranches in a
+    way a fixed share count does not.
 
-    Returns None when nobody has said how big it is meant to get, which is the
-    ordinary case and not something to nag about.
+    The book is shared, but an intention is not: two people buying the same
+    name are not working on each other's position, so this counts only their
+    own filled trades.
+
+    Returns None when nobody has said what share anything was, which is the
+    ordinary case for a one-off trade and not something to nag about.
     """
     data   = data if data is not None else load()
     ticker = ticker.upper().strip().lstrip("$")
@@ -1796,45 +1798,40 @@ def build_plan(user_id: int | str, ticker: str,
               and str(e["user_id"]) == str(user_id)
               and e.get("order_type") not in PROTECTIVE]
 
-    stated = [e for e in mine if e.get("full_size")]
+    stated = [e for e in mine if e.get("portion")]
     if not stated:
         return None
-    plan = stated[-1]
 
-    # Everything of theirs filled from the plan onwards, that plan's own
-    # trade included: a plan restated mid-build starts the count again, which
-    # is what somebody means when they resize.
-    since = [e for e in mine
-             if e["id"] >= plan["id"] and e.get("status") == FILLED]
-    built = sum(float(e["quantity"]) * (1 if e["side"] == plan["side"] else -1)
-                for e in since)
+    # A position closed and reopened is a new idea, so only what has been
+    # built since the name was last flat counts towards being "in".
+    account = Book(data)
+    if not account.position_size(ticker):
+        filled_since = [e for e in stated if e.get("status") == FILLED]
+        if filled_since:
+            return None
 
-    full    = float(plan["full_size"])
-    planned = int(plan.get("clips") or 1)
-    used    = len(since)
-    left    = max(0.0, full - built)
-    # What the next tranche is worth: what is left spread over the clips not
-    # yet taken. Falls back to an even split if more clips were used than
-    # planned, which happens when somebody adds an extra one.
-    remaining_clips = max(1, planned - used)
+    side  = stated[0]["side"]
+    built = sum(float(e["portion"]) * (1 if e["side"] == side else -1)
+                for e in stated if e.get("status") == FILLED)
+    first = float(stated[0]["portion"])
+
     return {
-        "full": full,
         "built": built,
-        "left": left,
-        "next_clip": round(left / remaining_clips) if left > 0 else 0.0,
-        "clips_planned": planned,
-        "clips_used": used,
-        "side": plan["side"],
-        "complete": built >= full - 1e-9,
-        "overbuilt": built > full + 1e-9,
-        "stated_at": plan["id"],
-        # The plan this is part of, so adding to a position does not mean
-        # typing out the target, the stop and the horizon again.
-        "target":  plan.get("target"),
-        "stop":    plan.get("stop"),
-        "horizon": plan.get("horizon") or "",
-        "clips":   planned,
-        "note":    plan.get("note", ""),
+        # What the opening tranche was, so another one the same can be sized
+        # without asking. Units rather than money: somebody scaling in adds
+        # similar size, and it is the number they will recognise.
+        "opening_size": float(stated[0]["quantity"]),
+        "left": max(0.0, 100.0 - built),
+        "portion": first,
+        "side": side,
+        "trades": len([e for e in stated if e.get("status") == FILLED]),
+        "complete": built >= 100.0 - config.PORTION_FULL_TOLERANCE,
+        "overbuilt": built > 100.0 + config.PORTION_FULL_TOLERANCE,
+        "stated_at": stated[0]["id"],
+        "target":  stated[-1].get("target"),
+        "stop":    stated[-1].get("stop"),
+        "horizon": stated[-1].get("horizon") or "",
+        "note":    stated[-1].get("note", ""),
     }
 
 
@@ -1849,7 +1846,10 @@ def open_plan(user_id: int | str, ticker: str,
     """
     data = data if data is not None else load()
     plan = build_plan(user_id, ticker, data)
-    if plan and not plan["complete"]:
+    if plan:
+        # Returned even when the position is full, so the caller can say so
+        # rather than claiming there is no plan at all. Whether there is room
+        # left is the caller's question, not this one's.
         return plan
 
     ticker = ticker.upper().strip().lstrip("$")
@@ -1859,7 +1859,8 @@ def open_plan(user_id: int | str, ticker: str,
               and str(e["user_id"]) == str(user_id)
               and e.get("status") == FILLED
               and e.get("order_type") not in PROTECTIVE
-              and (e.get("target") or e.get("stop") or e.get("horizon"))]
+              and (e.get("target") or e.get("stop") or e.get("horizon")
+                   or e.get("portion"))]
     if not mine:
         return None
 
@@ -1868,12 +1869,11 @@ def open_plan(user_id: int | str, ticker: str,
     if not held:
         return None          # the position is closed; the plan went with it
     return {
-        "full": None, "built": abs(held), "left": 0.0, "next_clip": 0.0,
-        "clips_planned": 1, "clips_used": 1, "side": last["side"],
-        "complete": True, "overbuilt": False, "stated_at": last["id"],
+        "built": 100.0, "left": 0.0, "portion": None, "side": last["side"],
+        "trades": 1, "complete": True, "overbuilt": False,
+        "stated_at": last["id"],
         "target": last.get("target"), "stop": last.get("stop"),
-        "horizon": last.get("horizon") or "", "clips": None,
-        "note": last.get("note", ""),
+        "horizon": last.get("horizon") or "", "note": last.get("note", ""),
     }
 
 
