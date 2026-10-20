@@ -904,8 +904,19 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
     # not something anyone can judge against them at a glance.
     equity  = account.equity(marks) or config.STARTING_CASH
     held    = account.position_size(ticker)
-    after   = held + (decision.quantity if side == "BUY" else -decision.quantity)
-    cash_after = account.cash - value if side == "BUY" else account.cash + value
+    signed  = decision.quantity if side == "BUY" else -decision.quantity
+    after   = held + signed
+    cash_after = account.cash - signed * (basis or 0)
+
+    # How much of this closes something already held, and how much opens new
+    # exposure. The two do very different things to the cash, and treating
+    # every sell as money coming in made opening a short read as earning half
+    # a million pounds.
+    if held and (held > 0) != (signed > 0):
+        closing_qty = min(decision.quantity, abs(held))
+    else:
+        closing_qty = 0.0
+    opening_qty = decision.quantity - closing_qty
 
     embed = discord.Embed(
         title = f"Request — {side} {decision.quantity:,.0f} ${ticker}",
@@ -930,11 +941,36 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
                  + _cap_note(abs(after) * (market or basis or 0), equity,
                              config.MAX_POSITION_PCT)),
         inline=True)
+    # What the cash line actually means depends on what is already held,
+    # which it never used to check. A sell that closes a long really does
+    # return money. A sell that opens a short raises cash in the book's
+    # accounting and that cash is nobody's: the obligation to buy the
+    # position back offsets it exactly, which is why the equity does not
+    # move. Printing "104.9% of the book" beside it invited precisely the
+    # wrong conclusion.
+    freed  = closing_qty * (basis or 0)
+    raised = opening_qty * (basis or 0) if side == "SELL" else 0.0
+
+    parts = []
+    if freed and side == "SELL":
+        parts.append(f"{_usd(freed)} freed by closing")
+    if raised:
+        parts.append(f"{_usd(raised)} raised against the short, owed back")
+    cash_line = _usd(cash_after)
+    if parts:
+        cash_line += "\n_" + ", ".join(parts) + "_"
+    else:
+        cash_line += f"\n{_share(cash_after, equity)} of the book"
+    embed.add_field(name="Cash after this", value=cash_line, inline=True)
+
+    # Equity is the number that does not lie about a short, so it is said
+    # beside the cash rather than left to be inferred from it.
     embed.add_field(
-        name  = "Cash after this",
-        value = f"{_usd(cash_after)}\n{_share(cash_after, equity)} of the book",
+        name  = "Book",
+        value = _usd(equity) + ("\n_unchanged by opening a short_"
+                                if raised else ""),
         inline=True)
-    embed.add_field(name="Book", value=_usd(equity), inline=True)
+
     # What goes on the ticket. The filler asked to be told the stake rather
     # than work it out, so it is on every request, and on the person's own
     # confirmation too: it is the number that makes "five percent of the

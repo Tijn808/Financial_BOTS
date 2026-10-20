@@ -1029,6 +1029,77 @@ def test_closing_early_is_not_a_failure(tmp: Path) -> None:
           paper.horizon_verdict("position", 900.0) == "as planned")
 
 
+def _field(interaction, name):
+    for f in interaction.embeds[-1].fields:
+        if f.name == name:
+            return f.value
+    return ""
+
+
+def test_the_cash_line_knows_what_is_already_held(tmp: Path) -> None:
+    """
+    It never checked. Every sell was treated as money coming in, so opening a
+    short read as earning half a million pounds and the book reported 104.9%
+    of itself in cash. The number matched the book's own accounting, which is
+    the classic stock-short model, but it invited exactly the wrong
+    conclusion: the obligation to buy the position back offsets it, which is
+    why the equity does not move at all.
+    """
+    print("\nwhat a sell does to the cash")
+    install(tmp)
+    original = config.ALLOW_SHORTS
+    config.ALLOW_SHORTS = True
+    try:
+        i = run("sell", StubInteraction(1, "Ava"), ticker="AAPL", note="x",
+                size=10.0, unit="quantity")
+        cash = _field(i, "Cash after this")
+        check("opening a short says the cash is owed back",
+              "owed back" in cash, cash)
+        check("and does not dress it up as a share of the book",
+              "of the book" not in cash, cash)
+        check("the equity is called out as unchanged",
+              "unchanged" in _field(i, "Book"), _field(i, "Book"))
+
+        fill(request(1, "Ava", "AAPL", 10, note="in"), 345.0)
+        i = run("sell", StubInteraction(1, "Ava"), ticker="AAPL", note="x",
+                size=10.0, unit="quantity")
+        cash = _field(i, "Cash after this")
+        check("closing a long says the money is freed",
+              "freed by closing" in cash, cash)
+        check("and claims nothing is owed", "owed back" not in cash, cash)
+
+        i = run("sell", StubInteraction(1, "Ava"), ticker="AAPL", note="x",
+                size=15.0, unit="quantity")
+        cash = _field(i, "Cash after this")
+        check("selling through a long says both halves",
+              "freed by closing" in cash and "owed back" in cash, cash)
+
+        i = run("buy", StubInteraction(1, "Ava"), ticker="MSFT", note="x",
+                size=2.0, unit="quantity")
+        cash = _field(i, "Cash after this")
+        check("a buy still reads as a share of the book",
+              "of the book" in cash and "owed" not in cash, cash)
+    finally:
+        config.ALLOW_SHORTS = original
+
+
+def test_a_short_does_not_move_the_equity(tmp: Path) -> None:
+    """The claim the confirmation now makes, checked against the book."""
+    install(tmp)
+    original = config.ALLOW_SHORTS
+    config.ALLOW_SHORTS = True
+    try:
+        before = paper.Book().equity({"AAPL": 345.0})
+        fill(request(1, "Ava", "AAPL", 10, side="sell", note="short"), 345.0)
+        after = paper.Book().equity({"AAPL": 345.0})
+        check("opening a short leaves the book where it was",
+              abs(after - before) < 1.0, f"{before:,.2f} -> {after:,.2f}")
+        check("while the cash did go up, which is the thing worth explaining",
+              paper.Book().cash > before, f"{paper.Book().cash:,.2f}")
+    finally:
+        config.ALLOW_SHORTS = original
+
+
 def test_any_share_from_a_sliver_to_the_lot(tmp: Path) -> None:
     """
     Nobody has to build in thirds. One go, two, four, or a tenth at a time.
@@ -2210,6 +2281,8 @@ if __name__ == "__main__":
         test_horizon_is_part_of_the_plan(root)
         test_overrunning_a_horizon_is_noticed(root)
         test_closing_early_is_not_a_failure(root)
+        test_the_cash_line_knows_what_is_already_held(root)
+        test_a_short_does_not_move_the_equity(root)
         test_any_share_from_a_sliver_to_the_lot(root)
         test_a_share_outside_nought_to_a_hundred(root)
         test_a_position_can_be_built_in_any_number_of_goes(root)
