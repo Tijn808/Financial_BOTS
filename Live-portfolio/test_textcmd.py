@@ -549,6 +549,53 @@ def test_no_probe_once_it_is_already_listening(tmp: Path) -> None:
           channel.pages == 1, f"{channel.pages} history calls")
 
 
+def test_the_restart_says_nothing_in_the_channel(tmp: Path) -> None:
+    """
+    Four of these went into the channel during a restart loop, each claiming
+    text requests were on while they were not. A restart reorganising itself
+    is nobody else's business, and anything a restart posts it will post
+    again every time it restarts.
+    """
+    install(tmp)
+    paper.mark_online(500)
+    paper.set_content_intent(False)
+    channel = StubChannel([StubMessage(600, "anyone watching NVDA", hours_ago=1)])
+    client  = _catch_up(channel, reading=False)
+
+    check("it still hands over to a start that can listen", client.closed)
+    check("but says nothing about it in the channel",
+          not any("Reading messages" in str((p.get("embed") or
+                                             discord.Embed()).title or "")
+                  for p in channel.posted),
+          _posted_text(channel)[:200])
+
+
+def test_text_requests_are_announced_once_and_only_once(tmp: Path) -> None:
+    install(tmp)
+    channel = StubChannel([])
+    client  = FakeBot(channel, reading=True)
+
+    asyncio.run(client._announce_text_requests())
+    first = len(channel.posted)
+    check("it is announced when it actually works", first == 1,
+          f"{first} posts")
+    check("and says what to type",
+          "buy AAPL 10" in _posted_text(channel), _posted_text(channel)[:200])
+
+    for _ in range(5):
+        asyncio.run(client._announce_text_requests())
+    check("and never again, however many times it starts",
+          len(channel.posted) == 1, f"{len(channel.posted)} posts")
+
+
+def test_nothing_is_announced_while_it_cannot_listen(tmp: Path) -> None:
+    install(tmp)
+    channel = StubChannel([])
+    asyncio.run(FakeBot(channel, reading=False)._announce_text_requests())
+    check("a bot that cannot read text does not claim it can",
+          channel.posted == [], _posted_text(channel)[:200])
+
+
 def test_a_mention_is_not_evidence_the_intent_is_on(tmp: Path) -> None:
     """
     Discord hands over the content of a message that mentions the bot whether
@@ -1240,6 +1287,9 @@ def main() -> None:
         test_it_notices_the_intent_with_nothing_new_to_read,
         test_the_probe_does_not_replay_old_requests,
         test_no_probe_once_it_is_already_listening,
+        test_the_restart_says_nothing_in_the_channel,
+        test_text_requests_are_announced_once_and_only_once,
+        test_nothing_is_announced_while_it_cannot_listen,
         test_a_mention_is_not_evidence_the_intent_is_on,
         test_ordinary_text_is_evidence,
         test_a_refusal_outranks_the_probe,

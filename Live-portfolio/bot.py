@@ -1016,6 +1016,7 @@ class PaperBot(discord.Client):
         await self.refresh_board()
         if config.TEXT_REQUESTS:
             await self._catch_up()
+            await self._announce_text_requests()
         await asyncio.to_thread(paper.mark_online)
 
     async def _smoke(self) -> None:
@@ -1180,6 +1181,39 @@ class PaperBot(discord.Client):
 
     # -- picking up after being off ---------------------------------------
 
+    async def _announce_text_requests(self) -> None:
+        """
+        Say once, and only once, that requests can be typed as messages.
+
+        Told when they actually work rather than when the bot is on its way
+        to making them work, and recorded so it is never said twice however
+        many times this starts.
+        """
+        if not self.reading_text:
+            return
+        data = await asyncio.to_thread(paper.load)
+        if data.get("said_text_requests"):
+            return
+        with paper._lock:
+            fresh = paper.load()
+            if fresh.get("said_text_requests"):
+                return
+            fresh["said_text_requests"] = True
+            paper.save(fresh)
+
+        await self._post(discord.Embed(
+            title       = "You can type trades as messages now",
+            description = ("`buy AAPL 10 note earnings runup` works as an "
+                           "ordinary message, same checks and same confirm "
+                           "button as `/buy`.\n\nThe reason to bother: the "
+                           "bot runs on a computer that is sometimes off, and "
+                           "Discord throws away a slash command nobody "
+                           "answered. A message is kept, so anything typed "
+                           "while it is down gets read back and queued when "
+                           "it returns."),
+            color       = COLORS["info"],
+        ))
+
     async def _catch_up(self) -> None:
         """
         Read back what was said while the bot was not running.
@@ -1332,13 +1366,12 @@ class PaperBot(discord.Client):
         await asyncio.to_thread(paper.set_content_intent, readable)
 
         if readable and not self.reading_text:
+            # Logged, not posted. This is the bot reorganising itself, which
+            # is nobody else's business, and a restart that announces itself
+            # will announce itself again every time it happens. Four of these
+            # went into the channel during a restart loop, each one claiming
+            # text requests were on while they were not.
             print("Message text is readable now; restarting to listen live.")
-            await self._post(discord.Embed(
-                title       = "Reading messages now",
-                description = "Text requests are on. Restarting once so they "
-                              "are picked up as they are typed.",
-                color       = COLORS["info"],
-            ))
             self.loop.create_task(self.close())
             return False
         return readable

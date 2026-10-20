@@ -97,6 +97,8 @@ _EMPTY: dict = {
     # When the gateway last refused the privileged intent. Direct evidence,
     # and it outranks anything inferred from reading messages.
     "message_content_refused_at": "",
+    # Said once, when text requests actually start working.
+    "said_text_requests":   False,
 }
 
 
