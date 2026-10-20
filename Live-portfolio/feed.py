@@ -63,8 +63,13 @@ class Quote:
 
     @property
     def in_book(self) -> float:
-        """The price converted into the currency the book is kept in."""
-        return money.to_book(self.price, self.currency or config.BOOK_CURRENCY)
+        """
+        The price in book money.
+
+        quote_to_book rather than to_book, because on a spread bet the rate
+        must not be applied to a price: the stake is already in pounds.
+        """
+        return money.quote_to_book(self.price, self.currency or config.BOOK_CURRENCY)
 
     @property
     def age(self) -> float:

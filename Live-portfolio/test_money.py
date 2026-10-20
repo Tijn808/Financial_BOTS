@@ -175,6 +175,7 @@ def test_symbols() -> None:
 
 def test_the_feed_states_its_currency() -> None:
     import feed
+    config.SPREAD_BET = False
     q = feed.Quote("SHEL.L", 3938.0, "yahoo", 0.0, "GBp")
     check("a quote converts itself into book money",
           abs(q.in_book - 39.38) < 0.001, str(q.in_book))
@@ -193,6 +194,7 @@ def test_the_book_only_ever_sees_one_currency() -> None:
     """
     import feed
     fixed_rate(0.75)
+    config.SPREAD_BET = False     # this one is about currency conversion
     real = feed.quotes
     feed.quotes = lambda ts: {
         "AAPL":   feed.Quote("AAPL", 100.0, "stub", 0.0, "USD"),
@@ -395,6 +397,133 @@ def test_a_points_fill_books_at_the_right_price() -> None:
           "1,430 pts" in said or "1,430" in said, said[:200])
 
 
+def test_the_rate_never_touches_a_spread_bet_price() -> None:
+    """
+    The worst bug this system has had. A spread bet is in pounds per point,
+    so no currency is ever exchanged and the rate must not reach a price.
+    Converting the quote at the live rate instead manufactures an FX exposure
+    the account does not have, and on a winning trade it reported a loss: the
+    wrong sign, stated confidently.
+    """
+    config.SPREAD_BET = True
+    try:
+        stake, entry_pts, now_pts = 23.0, 1430.0, 1500.0
+        real = stake * (now_pts - entry_pts)          # what IG actually pays
+
+        fixed_rate(0.7502)
+        entry = money.quote_to_book(entry_pts, "USc")
+        units = stake * 100
+        fixed_rate(0.70)                              # the rate moves hard
+        now   = money.quote_to_book(now_pts, "USc")
+        booked = units * (now - entry)
+
+        check("a spread bet's P&L is the stake times the points moved",
+              abs(booked - real) < 0.01, f"{booked:,.2f} against {real:,.2f}")
+        check("and it does not change when the exchange rate does",
+              abs(money.quote_to_book(entry_pts, "USc") - entry) < 1e-9)
+
+        # The same holds on a London name, where it always did.
+        check("a pence quote is a hundredth of a pound",
+              abs(money.quote_to_book(614.1, "GBp") - 6.141) < 1e-9)
+        check("and a dollar quote is read the same way, by points",
+              abs(money.quote_to_book(14.30, "USD") - 14.30) < 1e-9)
+    finally:
+        config.SPREAD_BET = False
+
+
+def test_amounts_still_convert_properly() -> None:
+    """
+    quote_to_book is for prices. A sum of money that really is in another
+    currency still has to cross the rate, or the distinction is pointless.
+    """
+    config.SPREAD_BET = True
+    try:
+        fixed_rate(0.75)
+        check("an amount in dollars still converts",
+              abs(money.to_book(100.0, "USD") - 75.0) < 1e-9,
+              str(money.to_book(100.0, "USD")))
+        check("while a price in points does not",
+              abs(money.quote_to_book(100.0, "USD") - 100.0) < 1e-9)
+    finally:
+        config.SPREAD_BET = False
+
+
+def _spread_bet_book(tmp_dir):
+    """A book in spread betting mode, quoting a London name at 614 points."""
+    import test_commands as T
+    import feed
+    T.install(Path(tmp_dir))
+    config.SPREAD_BET = True
+    fixed_rate(0.7502)
+    feed.quote_or_none = lambda t: feed.Quote(t, 614.1, "stub", 0.0, "GBp")
+    feed.marks = lambda ts: {t.upper(): 6.141 for t in ts}
+    return T
+
+
+def test_every_typed_price_crosses_once() -> None:
+    """
+    Everything a person types is in ticket points; everything it is compared
+    against is in pounds. /fill was converted and the rest were not, which
+    left a stop typed as 600 sitting against a mark of 6.14, unable to fire,
+    with nothing to say so.
+    """
+    import paper
+    with tempfile.TemporaryDirectory() as tmp:
+        T = _spread_bet_book(tmp)
+        try:
+            i = T.run("buy", T.StubInteraction(1, "Ava"), ticker="BP.L",
+                      quantity=100, note="x", limit=615.0, target=650.0,
+                      stop=600.0)
+            T.press(i, next(c.label for c in i.views[-1].children
+                            if c.label != "Cancel"))
+            e = paper.pending()[0]
+            check("a typed limit is stored in book money",
+                  abs(e["limit"] - 6.15) < 1e-9, str(e["limit"]))
+            check("so is a target", abs(e["target"] - 6.50) < 1e-9, str(e["target"]))
+            check("so is a stop", abs(e["stop"] - 6.00) < 1e-9, str(e["stop"]))
+            check("and they sit either side of the 6.141 mark, as intended",
+                  e["stop"] < 6.141 < e["target"])
+
+            said = i.text()
+            check("while the dialog reads back what was actually typed",
+                  "600 pts" in said and "650 pts" in said, said[:300])
+        finally:
+            config.SPREAD_BET = False
+
+
+def test_a_typed_stop_can_actually_fire() -> None:
+    """The point of the conversion: an unconverted stop never triggers."""
+    import paper, feed
+    with tempfile.TemporaryDirectory() as tmp:
+        T = _spread_bet_book(tmp)
+        try:
+            entry = paper.request(user_id=1, user_name="Ava", ticker="BP.L",
+                                  side="BUY", quantity=100, request_price=6.141,
+                                  currency="GBp")
+            # /fill does the converting; called directly it takes book money.
+            paper.fill(entry["id"], 6.141, by="Jodie", native_price=614.1)
+
+            # /stop queues straight away; a protective order is not something
+            # anybody should have to confirm twice.
+            i = T.run("stop", T.StubInteraction(1, "Ava"), ticker="BP.L",
+                      trigger=600.0)
+            check("the level is read back in the units it was typed in",
+                  "600 pts" in i.text(), i.text()[:200])
+            resting = [e for e in paper.pending()
+                       if e.get("order_type") in paper.PROTECTIVE]
+            check("the stop is queued in book money",
+                  resting and abs(resting[0]["trigger"] - 6.00) < 1e-9,
+                  str([(e["trigger"]) for e in resting]))
+
+            # Mark it live, then walk the price through the level.
+            paper.mark_resting(resting[0]["id"], by="Jodie")
+            went, _ = paper.watch_resting({"BP.L": 5.90})
+            check("and it fires when the mark goes through it",
+                  len(went) == 1, str(went))
+        finally:
+            config.SPREAD_BET = False
+
+
 # ── Run ───────────────────────────────────────────────────────────────────────
 
 def main() -> None:
@@ -424,6 +553,10 @@ def main() -> None:
     test_london_and_new_york_size_the_same_way()
     test_a_us_quote_is_not_called_pence()
     test_spread_betting_costs_nothing_to_convert()
+    test_the_rate_never_touches_a_spread_bet_price()
+    test_amounts_still_convert_properly()
+    test_every_typed_price_crosses_once()
+    test_a_typed_stop_can_actually_fire()
 
     print("\nThrough a real fill")
     test_a_pence_fill_is_not_booked_a_hundred_times_over()

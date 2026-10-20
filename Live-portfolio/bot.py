@@ -197,6 +197,21 @@ def _cap_note(part: float, whole: float, cap_pct: float) -> str:
     return ""
 
 
+def _typed(price: float | None, currency: str) -> float | None:
+    """
+    A price somebody typed, in book money.
+
+    Everything a person enters is in the units the broker's ticket shows: 614
+    for a London share, 1430 for SoFi. Everything the book compares it against
+    is in pounds. /fill was converted and the rest were not, which left a stop
+    typed as 600 sitting against a mark of 6.14, where it could never fire and
+    nothing would ever say so.
+    """
+    if price is None:
+        return None
+    return money.quote_to_book(float(price), currency)
+
+
 def _native(price: float | None, currency: str) -> str:
     """
     A price as the ticket actually shows it.
@@ -739,6 +754,13 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
     native_differs = bool(live and money.normalise(native)[0] != config.BOOK_CURRENCY
                           or (live and money.normalise(native)[1] != 1.0))
 
+    # Converted here, before anything compares them to a mark. The typed
+    # values are kept so the dialog reads back what was actually entered.
+    said_limit, said_target, said_stop = limit, target, stop
+    limit  = _typed(limit,  native)
+    target = _typed(target, native)
+    stop   = _typed(stop,   native)
+
     decision = risk.check_request(
         account,
         user_id      = user_id,
@@ -776,7 +798,8 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
                 (COLORS["buy"] if side == "BUY" else COLORS["sell"]),
     )
     embed.add_field(name="At",
-                    value=(_native(limit, native) if limit else "market"), inline=True)
+                    value=(_native(said_limit, native) if said_limit else "market"),
+                    inline=True)
     embed.add_field(name="Market now",
                     value=(f"{_native(raw, native)}\n{_usd(market)}"
                            if native_differs else _usd(market)), inline=True)
@@ -825,15 +848,27 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
         line  = f"**{_usd(stake)} per point**"
         if stake and stake < config.MIN_STAKE_WARN:
             line += "\n⚠️ may be under IG's minimum for this one"
-        line += f"\n_{decision.quantity:,.0f} shares' worth_"
+        # A quantity on a spread bet is notional: the dollar price is read as
+        # pounds, so 100 units of a US name is a third more exposure than 100
+        # real shares. Shown rather than left to be discovered on a statement.
+        real = None
+        if money.normalise(native)[0] != config.BOOK_CURRENCY:
+            try:
+                rate = money.rate(money.normalise(native)[0], config.BOOK_CURRENCY)
+                real = value / (raw / 100.0 * rate) if raw and rate else None
+            except money.RateError:
+                real = None
+        if real and abs(real - decision.quantity) > decision.quantity * 0.02:
+            line += (f"\n_same money as about {real:,.0f} shares bought "
+                     "outright_")
         embed.add_field(name="Size on the ticket", value=line, inline=True)
 
     if target or stop or horizon:
         plan = []
         if target:
-            plan.append(f"target {target:,.2f}")
+            plan.append(f"target {_native(said_target, native)}")
         if stop:
-            plan.append(f"stop {stop:,.2f}")
+            plan.append(f"stop {_native(said_stop, native)}")
         if horizon:
             plan.append(f"**{paper.horizon_label(horizon)}**")
         embed.add_field(name="Your plan", value=" · ".join(plan), inline=True)
@@ -1881,7 +1916,15 @@ async def slash_stop(interaction: discord.Interaction, ticker: str,
 
     side  = "SELL" if held > 0 else "BUY"
     quote = await asyncio.to_thread(feed.quote_or_none, ticker)
-    price = quote.price if quote else None
+    # The mark the stop will be watched against is in book money, and so is
+    # everything stored here. The trigger she types is in ticket points, like
+    # every other price a person enters, so it crosses once, here.
+    native  = money.minor_of(quote.currency) if (quote and config.SPREAD_BET) \
+        else (quote.currency if quote else config.BOOK_CURRENCY)
+    price   = quote.in_book if quote else None
+    said    = trigger
+    trigger = _typed(trigger, native)
+    limit   = _typed(limit, native)
 
     if trail:
         kind, level = paper.TRAILING, (price * (1 - trail / 100.0) if price else None)
@@ -1913,7 +1956,15 @@ async def slash_stop(interaction: discord.Interaction, ticker: str,
         color = COLORS["queue"],
     )
     embed.add_field(name="Type", value=_order_words(entry), inline=True)
-    embed.add_field(name="Market now", value=_usd(price), inline=True)
+    # Read back in the units it was typed in, beside the mark it will be
+    # watched against, so the two can be compared at a glance.
+    if said and config.SPREAD_BET:
+        embed.add_field(name="Level", value=_native(said, native), inline=True)
+    embed.add_field(name="Market now",
+                    value=(f"{_native(money.points(price, config.BOOK_CURRENCY), native)}"
+                           f"\n{_usd(price)}" if config.SPREAD_BET and price
+                           else _usd(price)),
+                    inline=True)
     embed.add_field(
         name  = "Next",
         value = "Jodie places it at the broker and runs `/placed`. After that it "
@@ -2160,7 +2211,7 @@ async def slash_fill(interaction: discord.Interaction, entry: int,
     native   = req.get("currency") or config.BOOK_CURRENCY
     typed    = float(price)
     try:
-        price = money.to_book(typed, native)
+        price = money.quote_to_book(typed, native)
     except money.RateError as e:
         await interaction.followup.send(
             embed=discord.Embed(
@@ -2565,7 +2616,15 @@ async def slash_mark(interaction: discord.Interaction, ticker: str, price: float
     await interaction.response.defer()
 
     ticker = ticker.upper().strip().lstrip("$")
-    await asyncio.to_thread(paper.set_mark, ticker, price, interaction.user.display_name)
+    # Typed off the same ticket as everything else, so converted the same way.
+    quote  = await asyncio.to_thread(feed.quote_or_none, ticker)
+    native = (money.minor_of(quote.currency) if (quote and config.SPREAD_BET)
+              else (quote.currency if quote else
+                    money.minor_of(config.BOOK_CURRENCY) if config.SPREAD_BET
+                    else config.BOOK_CURRENCY))
+    booked = _typed(price, native) if price else 0.0
+    await asyncio.to_thread(paper.set_mark, ticker, booked,
+                            interaction.user.display_name)
     if price <= 0:
         await interaction.followup.send(
             embed=discord.Embed(
@@ -3500,18 +3559,19 @@ async def slash_status(interaction: discord.Interaction):
     )
     embed.add_field(
         name  = "Costs",
-        value = (f"UK shares {config.COMMISSION_PCT_UK * 100:,.2f}% "
-                 f"(min {_usd(config.COMMISSION_MIN_UK)}) · "
-                 f"US shares {config.COMMISSION_PER_SHARE_US:,.2f}/share "
-                 f"(min ${config.COMMISSION_MIN_US:,.0f})\n"
-                 f"**Conversion {config.FX_FEE_PCT * 100:,.1f}% each way on "
-                 "anything not in "
-                 f"{config.BOOK_CURRENCY}** — far the biggest cost on a US "
-                 "trade\n"
-                 f"Overnight funding about "
-                 f"{paper.funding_rate('BUY') * 100:,.1f}%/yr on a long, "
-                 f"{paper.funding_rate('SELL') * 100:,.1f}%/yr on a short\n"
-                 "_all estimates; the real figure comes off the confirmation_"),
+        value = (("**Spread betting.** No commission: the cost is the spread, "
+                  "and that is already inside whatever price was actually got, "
+                  "so it is not charged again here. No conversion fee either, "
+                  "because a bet in "
+                  f"{config.BOOK_CURRENCY} per point never exchanges currency.\n"
+                  if config.SPREAD_BET else
+                  f"UK {config.COMMISSION_PCT_UK * 100:,.2f}% · "
+                  f"US {config.COMMISSION_PER_SHARE_US:,.2f}/share · "
+                  f"conversion {config.FX_FEE_PCT * 100:,.1f}% each way\n")
+                 + f"Overnight funding about "
+                   f"{paper.funding_rate('BUY') * 100:,.1f}%/yr on a long, "
+                   f"{paper.funding_rate('SELL') * 100:,.1f}%/yr on a short\n"
+                   "_estimates; the real figure comes off the confirmation_"),
         inline=False,
     )
     embed.add_field(

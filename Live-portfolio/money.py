@@ -119,6 +119,27 @@ def points(price: float, currency: str) -> float:
     return price if per_major != 1.0 else price * 100.0
 
 
+def quote_to_book(price: float, currency: str) -> float:
+    """
+    A quoted price in book money. This is the one to use for prices.
+
+    On a spread bet the exchange rate must not enter, and getting that wrong
+    is not a rounding error. The stake is in pounds per point, so a point is
+    worth a hundredth of a pound whatever the instrument is quoted in, and no
+    currency is ever exchanged. Converting the quote at the live rate instead
+    manufactures an FX exposure the account does not have: on a £23 a point
+    SoFi bet that went 70 points the right way, it reports a £699 loss against
+    a real £1,610 profit. The wrong sign, stated confidently.
+
+    to_book stays the true currency conversion and is still right for amounts
+    that really are in another currency, such as a commission floor quoted in
+    dollars. Prices come here.
+    """
+    if config.SPREAD_BET:
+        return points(price, currency) / 100.0
+    return to_book(price, currency)
+
+
 def stake_per_point(shares: float, price_in_book: float,
                     price_native: float, currency: str) -> float:
     """
