@@ -730,6 +730,43 @@ def test_a_trailing_stop_still_protects_a_long(tmp: Path) -> None:
           abs(level - 345.0 * 0.92) < 0.01, str(level))
 
 
+def test_the_size_cannot_be_read_two_ways(tmp: Path) -> None:
+    """
+    "25,000 SoFi" was read as 25,000 units, which is £250 a point, against
+    the £23 a point actually placed. Eleven times over, off a number that
+    looked perfectly ordinary. The size now has to be said unambiguously.
+    """
+    print("\nsaying how big")
+    install(tmp)
+
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x", stake=2.0)
+    check("a stake sizes the trade", "BUY 200 $AAPL" in i.text(), i.text()[:120])
+
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x", pounds=3450.0)
+    check("so does a pound amount", "BUY 10 $AAPL" in i.text(), i.text()[:120])
+
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x", quantity=10)
+    check("so does a unit count", "BUY 10 $AAPL" in i.text(), i.text()[:120])
+
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x")
+    check("and saying nothing is refused rather than guessed",
+          "Say how big" in i.text(), i.text()[:120])
+    check("nothing is queued from it", paper.pending() == [])
+
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x",
+            stake=2.0, pounds=3450.0)
+    check("two ways at once is refused too",
+          "once" in i.text(), i.text()[:120])
+
+    i = run("buy", StubInteraction(1, "Ava"), ticker="NOSUCH", note="x", stake=2.0)
+    check("a stake on something unpriceable says why",
+          "cannot be turned into a size" in i.text(), i.text()[:160])
+
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x", pounds=1.0)
+    check("an amount too small for one unit says so",
+          "less than one unit" in i.text(), i.text()[:160])
+
+
 def test_a_buy_has_to_say_why(tmp: Path) -> None:
     """
     Required, and deliberately not validated beyond being present. The point
@@ -741,8 +778,8 @@ def test_a_buy_has_to_say_why(tmp: Path) -> None:
     buy = command("buy")
     note = next(p for p in buy.parameters if p.name == "note")
     check("a reason is required on /buy", note.required)
-    check("and Discord asks for it early, not last",
-          [p.name for p in buy.parameters][:3] == ["ticker", "quantity", "note"],
+    check("and Discord asks for it before the size",
+          [p.name for p in buy.parameters][:2] == ["ticker", "note"],
           str([p.name for p in buy.parameters]))
 
     sell = next(p for p in command("sell").parameters if p.name == "note")
@@ -1909,6 +1946,7 @@ if __name__ == "__main__":
         test_lifecycle(root)
         test_a_trailing_stop_protects_a_short(root)
         test_a_trailing_stop_still_protects_a_long(root)
+        test_the_size_cannot_be_read_two_ways(root)
         test_a_buy_has_to_say_why(root)
         test_horizon_is_part_of_the_plan(root)
         test_overrunning_a_horizon_is_noticed(root)

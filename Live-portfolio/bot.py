@@ -742,6 +742,54 @@ class ConfirmAction(ExpiringView):
         self.stop()
 
 
+async def _resolve_size(ticker: str, quantity: int | None, stake: float | None,
+                        pounds: float | None) -> tuple[float | None, str]:
+    """
+    Work out how big the trade is, from whichever way it was given.
+
+    "25,000 SoFi" is ambiguous and it has already cost us: it was read as
+    25,000 units, which is £250 a point, against the £23 a point actually
+    placed. Eleven times over, from a number that looked perfectly ordinary.
+    So the size has to be said in a way that cannot be read two ways, and
+    exactly one of the three is accepted.
+
+    stake is the ticket's own unit. pounds is what most people mean when they
+    say a number. units are what the book counts in, and are simply the stake
+    times a hundred.
+    """
+    given = [x for x in (quantity, stake, pounds) if x]
+    if not given:
+        return None, ("Say how big: `stake` for pounds a point, `pounds` for "
+                      "total exposure, or `quantity` in units. One of the three.")
+    if len(given) > 1:
+        return None, ("Give the size once: `stake`, `pounds` or `quantity`, "
+                      "not more than one.")
+
+    if quantity:
+        return float(quantity), ""
+
+    quote = await asyncio.to_thread(feed.quote_or_none, ticker)
+    if quote is None:
+        return None, (f"No price for **${ticker}**, so a {'stake' if stake else 'pound'} "
+                      "amount cannot be turned into a size. Give `quantity` instead.")
+
+    unit = quote.in_book
+    if unit <= 0:
+        return None, f"**${ticker}** priced at zero, which cannot be sized."
+
+    if stake:
+        pts  = money.points(quote.price, quote.currency)
+        size = float(stake) * pts / unit
+    else:
+        size = float(pounds) / unit
+
+    size = round(size)
+    if size < 1:
+        return None, ("That works out at less than one unit. Try a larger "
+                      f"{'stake' if stake else 'amount'}.")
+    return float(size), ""
+
+
 async def _assess(user_id: int, ticker: str, side: str, quantity: float,
                   limit: float | None, target: float | None,
                   stop: float | None, horizon: str = "",
@@ -1847,8 +1895,10 @@ async def _size_autocomplete(interaction: discord.Interaction, current: str):
 @client.tree.command(name="buy", description="Request a buy — no price, she fills it")
 @app_commands.describe(
     ticker="Ticker symbol, e.g. AAPL",
-    quantity="Number of shares",
     note="Why. Required — / will do if you really have nothing to say.",
+    stake="Size as £ per point, the way the IG ticket is written.",
+    pounds="Size as total £ exposure. What most people mean by \"25k\".",
+    quantity="Size in units, which is the stake times a hundred.",
     limit="Optional — the most you will pay. Omitted means at market.",
     target="Optional — where you intend to take profit. /review checks it.",
     stop="Optional — where you intend to cut. /review checks it.",
@@ -1858,8 +1908,9 @@ async def _size_autocomplete(interaction: discord.Interaction, current: str):
 )
 @app_commands.choices(horizon=_HORIZON_CHOICES)
 @app_commands.autocomplete(quantity=_size_autocomplete)
-async def slash_buy(interaction: discord.Interaction, ticker: str, quantity: int,
-                    note: str,
+async def slash_buy(interaction: discord.Interaction, ticker: str, note: str,
+                    stake: float | None = None, pounds: float | None = None,
+                    quantity: int | None = None,
                     limit: float | None = None, target: float | None = None,
                     stop: float | None = None, horizon: str = "",
                     full_size: int | None = None, clips: int | None = None):
@@ -1871,14 +1922,20 @@ async def slash_buy(interaction: discord.Interaction, ticker: str, quantity: int
     if not await _gate(interaction, need="trade"):
         return
     await interaction.response.defer()
-    await _propose(interaction, ticker, "BUY", float(quantity), limit, target,
+    size, problem = await _resolve_size(ticker, quantity, stake, pounds)
+    if problem:
+        await interaction.followup.send(problem, ephemeral=True)
+        return
+    await _propose(interaction, ticker, "BUY", size, limit, target,
                    stop, note, horizon, full_size, clips)
 
 
 @client.tree.command(name="sell", description="Request a sell — no price, she fills it")
 @app_commands.describe(
     ticker="Ticker symbol",
-    quantity="Number of shares",
+    stake="Size as £ per point, the way the IG ticket is written.",
+    pounds="Size as total £ exposure. What most people mean by \"25k\".",
+    quantity="Size in units, which is the stake times a hundred.",
     limit="Optional — the least you will accept. Omitted means at market.",
     target="Optional — where you intend to take profit (for a short)",
     stop="Optional — where you intend to cut (for a short)",
@@ -1889,7 +1946,9 @@ async def slash_buy(interaction: discord.Interaction, ticker: str, quantity: int
 )
 @app_commands.choices(horizon=_HORIZON_CHOICES)
 @app_commands.autocomplete(ticker=_held_autocomplete, quantity=_size_autocomplete)
-async def slash_sell(interaction: discord.Interaction, ticker: str, quantity: int,
+async def slash_sell(interaction: discord.Interaction, ticker: str,
+                     stake: float | None = None, pounds: float | None = None,
+                     quantity: int | None = None,
                      limit: float | None = None, target: float | None = None,
                      stop: float | None = None, note: str = "",
                      horizon: str = "",
@@ -1897,7 +1956,11 @@ async def slash_sell(interaction: discord.Interaction, ticker: str, quantity: in
     if not await _gate(interaction, need="trade"):
         return
     await interaction.response.defer()
-    await _propose(interaction, ticker, "SELL", float(quantity), limit, target,
+    size, problem = await _resolve_size(ticker, quantity, stake, pounds)
+    if problem:
+        await interaction.followup.send(problem, ephemeral=True)
+        return
+    await _propose(interaction, ticker, "SELL", size, limit, target,
                    stop, note, horizon, full_size, clips)
 
 
