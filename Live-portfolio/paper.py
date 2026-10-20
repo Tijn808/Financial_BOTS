@@ -1811,16 +1811,69 @@ def build_plan(user_id: int | str, ticker: str,
 
     full    = float(plan["full_size"])
     planned = int(plan.get("clips") or 1)
+    used    = len(since)
+    left    = max(0.0, full - built)
+    # What the next tranche is worth: what is left spread over the clips not
+    # yet taken. Falls back to an even split if more clips were used than
+    # planned, which happens when somebody adds an extra one.
+    remaining_clips = max(1, planned - used)
     return {
         "full": full,
         "built": built,
-        "left": max(0.0, full - built),
+        "left": left,
+        "next_clip": round(left / remaining_clips) if left > 0 else 0.0,
         "clips_planned": planned,
-        "clips_used": len(since),
+        "clips_used": used,
         "side": plan["side"],
         "complete": built >= full - 1e-9,
         "overbuilt": built > full + 1e-9,
         "stated_at": plan["id"],
+        # The plan this is part of, so adding to a position does not mean
+        # typing out the target, the stop and the horizon again.
+        "target":  plan.get("target"),
+        "stop":    plan.get("stop"),
+        "horizon": plan.get("horizon") or "",
+        "clips":   planned,
+        "note":    plan.get("note", ""),
+    }
+
+
+def open_plan(user_id: int | str, ticker: str,
+              data: dict | None = None) -> dict | None:
+    """
+    The plan already on record for this person in this name, if any.
+
+    Falls back to the last filled trade when no build size was stated, so a
+    second buy in something somebody already holds still inherits the target,
+    the stop and the horizon rather than demanding them again.
+    """
+    data = data if data is not None else load()
+    plan = build_plan(user_id, ticker, data)
+    if plan and not plan["complete"]:
+        return plan
+
+    ticker = ticker.upper().strip().lstrip("$")
+    mine   = [e for e in data["entries"]
+              if e.get("kind", "TRADE") == "TRADE"
+              and e["ticker"] == ticker
+              and str(e["user_id"]) == str(user_id)
+              and e.get("status") == FILLED
+              and e.get("order_type") not in PROTECTIVE
+              and (e.get("target") or e.get("stop") or e.get("horizon"))]
+    if not mine:
+        return None
+
+    last = mine[-1]
+    held = Book(data).position_size(ticker)
+    if not held:
+        return None          # the position is closed; the plan went with it
+    return {
+        "full": None, "built": abs(held), "left": 0.0, "next_clip": 0.0,
+        "clips_planned": 1, "clips_used": 1, "side": last["side"],
+        "complete": True, "overbuilt": False, "stated_at": last["id"],
+        "target": last.get("target"), "stop": last.get("stop"),
+        "horizon": last.get("horizon") or "", "clips": None,
+        "note": last.get("note", ""),
     }
 
 

@@ -743,7 +743,8 @@ class ConfirmAction(ExpiringView):
 
 
 async def _resolve_size(ticker: str, quantity: int | None, stake: float | None,
-                        pounds: float | None) -> tuple[float | None, str]:
+                        pounds: float | None,
+                        plan: dict | None = None) -> tuple[float | None, str]:
     """
     Work out how big the trade is, from whichever way it was given.
 
@@ -759,6 +760,11 @@ async def _resolve_size(ticker: str, quantity: int | None, stake: float | None,
     """
     given = [x for x in (quantity, stake, pounds) if x]
     if not given:
+        # Adding to something already being built needs no size: the plan
+        # already said how big it gets and in how many goes, so the next one
+        # is simply what is left over the clips still to take.
+        if plan and plan.get("next_clip"):
+            return float(plan["next_clip"]), ""
         return None, ("Say how big: `stake` for pounds a point, `pounds` for "
                       "total exposure, or `quantity` in units. One of the three.")
     if len(given) > 1:
@@ -1948,15 +1954,15 @@ async def _size_autocomplete(interaction: discord.Interaction, current: str):
 @app_commands.describe(
     ticker="Ticker symbol, e.g. AAPL",
     note="Why. Required — / will do if you really have nothing to say.",
-    stake="Size as £ per point, the way the IG ticket is written.",
-    pounds="Size as total £ exposure. What most people mean by \"25k\".",
-    quantity="Size in units, which is the stake times a hundred.",
+    stake="Size: £ per point, as the IG ticket is written. One of these three.",
+    pounds="Size: total £ exposure. What most people mean by \"25k\".",
+    quantity="Size: units, which is the stake times a hundred.",
+    target="Where you take profit. Required to open; carried over after.",
+    stop="Where you admit you were wrong. Required to open; carried over after.",
+    horizon="How long you mean to hold it. Required to open; carried over after.",
     limit="Optional — the most you will pay. Omitted means at market.",
-    target="Optional — where you intend to take profit. /review checks it.",
-    stop="Optional — where you intend to cut. /review checks it.",
-    horizon="Optional — how long you mean to hold it. /review checks.",
-    full_size="Optional — the full position you are building to, in shares.",
-    clips="Optional — how many buys you mean to take to get there.",
+    full_size="Optional — the full position you are building to.",
+    clips="Optional — how many buys to get there. Sets your clip size.",
 )
 @app_commands.choices(horizon=_HORIZON_CHOICES)
 @app_commands.autocomplete(quantity=_size_autocomplete)
@@ -1974,10 +1980,39 @@ async def slash_buy(interaction: discord.Interaction, ticker: str, note: str,
     if not await _gate(interaction, need="trade"):
         return
     await interaction.response.defer()
-    size, problem = await _resolve_size(ticker, quantity, stake, pounds)
+    # Anything already on record for this name carries over, so adding to a
+    # position means naming it and saying why, not typing the plan out again.
+    plan = await asyncio.to_thread(paper.open_plan, interaction.user.id, ticker)
+    if plan:
+        target    = target    if target    is not None else plan.get("target")
+        stop      = stop      if stop      is not None else plan.get("stop")
+        horizon   = horizon   or plan.get("horizon") or ""
+        # full_size and clips are deliberately NOT carried onto the entry.
+        # Stating a full size is what marks the start of a build, so copying
+        # it onto every clip makes each one look like a fresh plan and resets
+        # the count: clip three reads as clip one, for ever. The plan is read
+        # back from the entry that stated it instead.
+
+    size, problem = await _resolve_size(ticker, quantity, stake, pounds, plan)
     if problem:
         await interaction.followup.send(problem, ephemeral=True)
         return
+
+    # On a new position the plan has to be stated. On a later clip it is
+    # already known, which is the whole point of carrying it over.
+    missing = [name for name, value in
+               (("stop", stop), ("target", target), ("horizon", horizon))
+               if not value]
+    if config.REQUIRE_PLAN and missing and not plan:
+        await interaction.followup.send(
+            f"Opening a position needs a plan. Missing: **{', '.join(missing)}**."
+            "\n\nWhere you will take profit, where you will admit you were "
+            "wrong, and how long you mean to hold it. `/review` reads all "
+            "three back to you later, and adding to this position afterwards "
+            "will not ask again.",
+            ephemeral=True)
+        return
+
     await _propose(interaction, ticker, "BUY", size, limit, target,
                    stop, note, horizon, full_size, clips)
 
@@ -1985,30 +2020,42 @@ async def slash_buy(interaction: discord.Interaction, ticker: str, note: str,
 @client.tree.command(name="sell", description="Request a sell — no price, she fills it")
 @app_commands.describe(
     ticker="Ticker symbol",
-    stake="Size as £ per point, the way the IG ticket is written.",
-    pounds="Size as total £ exposure. What most people mean by \"25k\".",
-    quantity="Size in units, which is the stake times a hundred.",
+    note="Why. Required — / will do if you really have nothing to say.",
+    stake="Size: £ per point, as the IG ticket is written. One of these three.",
+    pounds="Size: total £ exposure.",
+    quantity="Size: units, which is the stake times a hundred.",
     limit="Optional — the least you will accept. Omitted means at market.",
-    target="Optional — where you intend to take profit (for a short)",
-    stop="Optional — where you intend to cut (for a short)",
-    note="Optional — why",
+    target="Optional — where you take profit, if this opens a short.",
+    stop="Optional — where you cut, if this opens a short.",
     horizon="Optional — how long you mean to hold it. /review checks.",
     full_size="Optional — the full position you are building to, in shares.",
     clips="Optional — how many buys you mean to take to get there.",
 )
 @app_commands.choices(horizon=_HORIZON_CHOICES)
 @app_commands.autocomplete(ticker=_held_autocomplete, quantity=_size_autocomplete)
-async def slash_sell(interaction: discord.Interaction, ticker: str,
+async def slash_sell(interaction: discord.Interaction, ticker: str, note: str,
                      stake: float | None = None, pounds: float | None = None,
                      quantity: int | None = None,
                      limit: float | None = None, target: float | None = None,
-                     stop: float | None = None, note: str = "",
-                     horizon: str = "",
+                     stop: float | None = None, horizon: str = "",
                      full_size: int | None = None, clips: int | None = None):
     if not await _gate(interaction, need="trade"):
         return
     await interaction.response.defer()
-    size, problem = await _resolve_size(ticker, quantity, stake, pounds)
+    # A sell inherits a plan the same way, which matters for a short being
+    # built in clips. Closing one does not need a plan of its own: it is the
+    # end of a plan rather than the start of one.
+    plan = await asyncio.to_thread(paper.open_plan, interaction.user.id, ticker)
+    if plan and plan.get("side") == "SELL":
+        target    = target    if target    is not None else plan.get("target")
+        stop      = stop      if stop      is not None else plan.get("stop")
+        horizon   = horizon   or plan.get("horizon") or ""
+        # See the note in /buy: a stated full size is what starts a build, so
+        # it must not be copied onto the clips that follow it.
+
+    size, problem = await _resolve_size(
+        ticker, quantity, stake, pounds,
+        plan if (plan and plan.get("side") == "SELL") else None)
     if problem:
         await interaction.followup.send(problem, ephemeral=True)
         return
@@ -2023,8 +2070,8 @@ async def slash_sell(interaction: discord.Interaction, ticker: str,
     note="Optional — why you are closing it",
 )
 @app_commands.autocomplete(ticker=_held_autocomplete)
-async def slash_close(interaction: discord.Interaction, ticker: str,
-                      limit: float | None = None, note: str = ""):
+async def slash_close(interaction: discord.Interaction, ticker: str, note: str,
+                      limit: float | None = None):
     if not await _gate(interaction, need="trade"):
         return
     await interaction.response.defer()

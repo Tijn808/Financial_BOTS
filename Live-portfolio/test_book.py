@@ -61,6 +61,9 @@ def _standard_book_size() -> None:
     # points, which is a fact about IG's ticket rather than about the book, so
     # it is pinned off here and exercised on its own in test_money.py.
     config.SPREAD_BET = False
+    # Opening with a plan is exercised on its own; the fixtures here are
+    # about the arithmetic and the plumbing around it.
+    config.REQUIRE_PLAN = False
 
 
 def fresh_book(tmp: Path) -> None:

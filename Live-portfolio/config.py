@@ -326,6 +326,15 @@ FX_TIMEOUT_SECONDS = 8
 # something that six thoughtful notes would not.
 REQUIRE_NOTE = True
 
+# Opening a position has to come with a plan: where you take profit, where you
+# admit you were wrong, and how long you mean to hold it. All three are read
+# back by /review, and none of them can be reconstructed afterwards — a stop
+# invented after the fact is just the price it went to.
+#
+# Only on opening. Adding to a position carries the plan it already has, so a
+# later clip needs the name and a reason and nothing else.
+REQUIRE_PLAN = True
+
 
 # ── How long a trade was meant to last ────────────────────────────────────────
 # A target and a stop say where you will get out. They say nothing about when,

@@ -176,6 +176,9 @@ def test_symbols() -> None:
 def test_the_feed_states_its_currency() -> None:
     import feed
     config.SPREAD_BET = False
+    # Opening with a plan is exercised on its own; the fixtures here are
+    # about the arithmetic and the plumbing around it.
+    config.REQUIRE_PLAN = False
     q = feed.Quote("SHEL.L", 3938.0, "yahoo", 0.0, "GBp")
     check("a quote converts itself into book money",
           abs(q.in_book - 39.38) < 0.001, str(q.in_book))
