@@ -742,6 +742,33 @@ class ConfirmAction(ExpiringView):
         self.stop()
 
 
+def _check_portion(portion: float | None) -> str:
+    """
+    Any share from a sliver to the lot, and nothing outside that.
+
+    A single trade claiming more than a full position is a contradiction: if
+    one trade is all you want, it is a full position, which is 100. Going
+    past a full position across several trades is a different thing and is
+    allowed, flagged on the confirmation as it happens.
+    """
+    if portion is None:
+        return ""
+    if portion <= 0:
+        return ("A share has to be above zero. Use 100 if this trade is the "
+                "whole position, 50 for half, 25 for a quarter.")
+    if portion > 100:
+        return (f"{portion:,.0f}% is more than a full position in one go. The "
+                "most a single trade can be is 100, which means this is all "
+                "of it. To end up over a full position, add to it afterwards "
+                "and it will say so.")
+    return ""
+
+
+def _portion_pct(share: float) -> str:
+    """A share of a position, with a decimal only when there is one to show."""
+    return f"{share:,.0f}%" if abs(share - round(share)) < 0.05 else f"{share:,.1f}%"
+
+
 async def _resolve_size(ticker: str, size: float | None, unit: str,
                         plan: dict | None = None) -> tuple[float | None, str]:
     """
@@ -908,14 +935,14 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
         share = portion or (plan.get("portion") if plan else None)
         before = plan["built"] if plan else 0.0
         after  = before + (share or 0.0)
-        line   = f"**{after:,.0f}% of a full position**"
+        line   = f"**{_portion_pct(after)} of a full position**"
         if share:
-            line = f"this is **{share:,.0f}%**\n{line}"
+            line = f"this is **{_portion_pct(share)}**\n{line}"
         slack = config.PORTION_FULL_TOLERANCE
         if after < 100 - slack:
-            line += f"\n{100 - after:,.0f}% still to add"
+            line += f"\n{_portion_pct(100 - after)} still to add"
         elif after > 100 + slack:
-            line += f"\n**{after - 100:,.0f}% past full**"
+            line += f"\n**{_portion_pct(after - 100)} past full**"
         else:
             line += "\n**this fills it**"
         embed.add_field(name="Building the position", value=line, inline=True)
@@ -1949,7 +1976,8 @@ async def _size_autocomplete(interaction: discord.Interaction, current: str):
     target="Where you take profit.",
     stop="Where you admit you were wrong.",
     horizon="How long you mean to hold it.",
-    portion="What share of a full position this is. 100 means all of it.",
+    portion="What share of a full position this is: 100 for all of it, 50 for "
+            "half, any number in between.",
     limit="Optional — the most you will pay. Omitted means at market.",
 )
 @app_commands.choices(horizon=_HORIZON_CHOICES, unit=_UNIT_CHOICES)
@@ -1965,6 +1993,11 @@ async def slash_buy(interaction: discord.Interaction, ticker: str, note: str,
     if not await _gate(interaction, need="trade"):
         return
     await interaction.response.defer()
+    problem = _check_portion(portion)
+    if problem:
+        await interaction.followup.send(problem, ephemeral=True)
+        return
+
     # Anything already on record for this name carries over, so adding to a
     # position means naming it and saying why, not typing the plan out again.
     plan = await asyncio.to_thread(paper.open_plan, interaction.user.id, ticker)
@@ -2029,6 +2062,11 @@ async def slash_add(interaction: discord.Interaction, ticker: str, note: str,
         return
     await interaction.response.defer()
 
+    problem = _check_portion(portion)
+    if problem:
+        await interaction.followup.send(problem, ephemeral=True)
+        return
+
     plan = await asyncio.to_thread(paper.open_plan, interaction.user.id, ticker)
     if plan is None:
         await interaction.followup.send(
@@ -2091,6 +2129,11 @@ async def slash_sell(interaction: discord.Interaction, ticker: str, note: str,
     if not await _gate(interaction, need="trade"):
         return
     await interaction.response.defer()
+    problem = _check_portion(portion)
+    if problem:
+        await interaction.followup.send(problem, ephemeral=True)
+        return
+
     # A sell inherits a plan the same way, which matters for a short being
     # built in tranches. Closing one needs no plan of its own: it is the
     # end of a plan rather than the start of one.

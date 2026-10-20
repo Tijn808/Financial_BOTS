@@ -1027,6 +1027,76 @@ def test_closing_early_is_not_a_failure(tmp: Path) -> None:
           paper.horizon_verdict("position", 900.0) == "as planned")
 
 
+def test_any_share_from_a_sliver_to_the_lot(tmp: Path) -> None:
+    """
+    Nobody has to build in thirds. One go, two, four, or a tenth at a time.
+    """
+    print("\nany share you like")
+    bad = []
+    for share, shown in ((100.0, "100%"), (50.0, "50%"), (25.0, "25%"),
+                         (20.0, "20%"), (12.5, "12.5%"), (7.5, "7.5%"),
+                         (1.0, "1%"), (0.5, "0.5%")):
+        install(tmp)
+        i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x",
+                size=10.0, unit="quantity", portion=share)
+        if f"{shown} of a full position" not in i.text():
+            bad.append(f"{share} did not read as {shown}")
+    check("every share reads back the way it was given", not bad,
+          "; ".join(bad))
+
+
+def test_a_share_outside_nought_to_a_hundred(tmp: Path) -> None:
+    """
+    One trade claiming more than a full position is a contradiction: if one
+    trade is all you want, it is a full position, which is 100.
+    """
+    install(tmp)
+    for bad_value in (0.0, -10.0, -0.5):
+        i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x",
+                size=10.0, unit="quantity", portion=bad_value)
+        if "above zero" not in i.text():
+            check("nothing at or below zero", False, f"{bad_value}: {i.text()[:90]}")
+            break
+    else:
+        check("nothing at or below zero", True)
+
+    for bad_value in (101.0, 150.0, 1000.0):
+        i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x",
+                size=10.0, unit="quantity", portion=bad_value)
+        if "more than a full position in one go" not in i.text():
+            check("and nothing over a hundred", False, f"{bad_value}: {i.text()[:90]}")
+            break
+    else:
+        check("and nothing over a hundred", True)
+
+    check("none of them queue anything", paper.pending() == [])
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x",
+            size=10.0, unit="quantity", portion=100.0)
+    check("a hundred itself is fine", bool(i.views), i.text()[:120])
+
+
+def test_a_position_can_be_built_in_any_number_of_goes(tmp: Path) -> None:
+    install(tmp)
+    # Two halves.
+    i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x",
+            size=10.0, unit="quantity", portion=50.0)
+    confirm(i); paper.fill(paper.pending()[0]["id"], 345.0, by="Jodie")
+    i = run("add", StubInteraction(1, "Ava"), ticker="AAPL", note="x")
+    check("two halves make a full position",
+          "this fills it" in i.text(), i.text()[:300])
+
+    # And one go, which is just a trade.
+    install(tmp)
+    i = run("buy", StubInteraction(2, "Ben"), ticker="MSFT", note="x",
+            size=2.0, unit="quantity", portion=100.0)
+    check("one go fills it outright",
+          "this fills it" in i.text(), i.text()[:300])
+    confirm(i); paper.fill(paper.pending()[0]["id"], 530.0, by="Jodie")
+    i = run("add", StubInteraction(2, "Ben"), ticker="MSFT", note="x")
+    check("and there is nothing left to add",
+          "already at **100%**" in i.text(), i.text()[:200])
+
+
 def test_building_a_position_in_shares(tmp: Path) -> None:
     """
     A share of a full position rather than a share count and a number of
@@ -2138,6 +2208,9 @@ if __name__ == "__main__":
         test_horizon_is_part_of_the_plan(root)
         test_overrunning_a_horizon_is_noticed(root)
         test_closing_early_is_not_a_failure(root)
+        test_any_share_from_a_sliver_to_the_lot(root)
+        test_a_share_outside_nought_to_a_hundred(root)
+        test_a_position_can_be_built_in_any_number_of_goes(root)
         test_building_a_position_in_shares(root)
         test_a_full_position_stops_offering_more(root)
         test_scaling_in_is_not_a_double_tap(root)
