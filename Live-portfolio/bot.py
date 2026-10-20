@@ -198,13 +198,21 @@ def _cap_note(part: float, whole: float, cap_pct: float) -> str:
 
 
 def _native(price: float | None, currency: str) -> str:
-    """A price as the exchange actually quotes it, pence and all."""
+    """
+    A price as the ticket actually shows it.
+
+    Spread bets are quoted in points on every market, so they are labelled
+    that way rather than borrowed from one currency's minor unit: calling a
+    US quote "1,430p" would be worse than saying nothing.
+    """
     if price is None:
         return "—"
     major, per = money.normalise(currency)
-    if per != 1.0:
-        return f"{price:,.2f}p"
-    return f"{money.symbol(major)}{price:,.2f}"
+    if per == 1.0:
+        return f"{money.symbol(major)}{price:,.2f}"
+    if config.SPREAD_BET:
+        return f"{price:,.0f} pts"
+    return f"{price:,.2f}p"
 
 
 def _signed(v: float) -> str:
@@ -369,7 +377,11 @@ def _entry_label(e: dict) -> str:
         return f"#{e['id']} borrow {e['ticker']} {_usd(e['amount'])}"
     price = e.get("fill_price")
     tail  = f"@ {price:,.2f}" if price else e.get("status", "").lower()
-    return f"#{e['id']} {e['side']} {e['quantity']:,.0f} {e['ticker']} {tail}"
+    # The stake rides along in her picker too, so /fill can be chosen off the
+    # same number that went on the ticket.
+    stake = f" · {e['stake']:,.2f}/pt" if e.get("stake") else ""
+    return (f"#{e['id']} {e['side']} {e['quantity']:,.0f} {e['ticker']}"
+            f"{stake} {tail}")
 
 
 async def _mine_autocomplete(interaction: discord.Interaction, current: str):
@@ -416,6 +428,8 @@ async def _queue_autocomplete(interaction: discord.Interaction, current: str):
 def _request_line(e: dict, place: int | None = None) -> str:
     bits = [f"`{place}.`" if place else "`#`",
             f"`#{e['id']}`", f"**{e['side']} {e['quantity']:,.0f} ${e['ticker']}**"]
+    if e.get("stake"):
+        bits.append(f"**{_usd(e['stake'])}/pt**")
     if e.get("limit"):
         bits.append(f"limit {e['limit']:,.2f}")
     else:
@@ -558,7 +572,8 @@ class ConfirmRequest(ExpiringView):
 
     def __init__(self, *, user_id, user_name, ticker, side, quantity,
                  limit, target, stop, note, request_price, currency="",
-                 horizon="", full_size=None, clips=None, confirm_label=""):
+                 horizon="", full_size=None, clips=None, stake=None,
+                 confirm_label=""):
         super().__init__(timeout=config.CONFIRM_TIMEOUT)
         # An unusually large trade is allowed, but it should not be possible to
         # wave through without reading the number. Putting the amount on the
@@ -569,7 +584,7 @@ class ConfirmRequest(ExpiringView):
             user_id=user_id, user_name=user_name, ticker=ticker, side=side,
             quantity=quantity, limit=limit, target=target, stop=stop,
             note=note, request_price=request_price, currency=currency,
-            horizon=horizon, full_size=full_size, clips=clips,
+            horizon=horizon, full_size=full_size, clips=clips, stake=stake,
         )
         self.user_id = user_id
         self.done    = False
@@ -714,6 +729,13 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
     live   = await asyncio.to_thread(feed.quote_or_none, ticker)
     native = live.currency if live else config.BOOK_CURRENCY
     raw    = live.price if live else None
+    if config.SPREAD_BET and raw is not None:
+        # IG's ticket is in points whichever market it is, so SoFi reads as
+        # 1430 rather than 14.30. The price and the currency have to move
+        # together here: restating one without the other is how a stake comes
+        # out a hundred times too big.
+        raw    = money.points(raw, native)
+        native = money.minor_of(native)
     native_differs = bool(live and money.normalise(native)[0] != config.BOOK_CURRENCY
                           or (live and money.normalise(native)[1] != 1.0))
 
@@ -796,6 +818,16 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
             line += "\n**this completes it**"
         embed.add_field(name="Building the position", value=line, inline=True)
 
+    # What to actually put on the ticket. She asked for per point, so it is
+    # worked out here rather than by her, on every request, every time.
+    if config.SPREAD_BET and raw:
+        stake = money.stake_per_point(decision.quantity, market or 0.0, raw, native)
+        line  = f"**{_usd(stake)} per point**"
+        if stake and stake < config.MIN_STAKE_WARN:
+            line += "\n⚠️ may be under IG's minimum for this one"
+        line += f"\n_{decision.quantity:,.0f} shares' worth_"
+        embed.add_field(name="Size on the ticket", value=line, inline=True)
+
     if target or stop or horizon:
         plan = []
         if target:
@@ -817,6 +849,8 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
         ticker=ticker, side=side, quantity=decision.quantity, limit=limit,
         target=target, stop=stop, request_price=market, currency=native,
         full_size=full_size, clips=clips,
+        stake=(money.stake_per_point(decision.quantity, market or 0.0, raw, native)
+               if config.SPREAD_BET and raw else None),
         confirm_label=(f"Yes, {side.lower()} {_usd(value)} of {ticker}"
                        if decision.oversized else ""),
     )

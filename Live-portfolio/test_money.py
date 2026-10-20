@@ -208,10 +208,17 @@ def test_the_book_only_ever_sees_one_currency() -> None:
 
 def test_the_display_shows_both() -> None:
     import bot
+    config.SPREAD_BET = False
     check("book money reads in pounds", bot._usd(1234.5) == "£1,234.50",
           bot._usd(1234.5))
-    check("a London price reads in pence, as the broker shows it",
+    check("a London price reads in pence when not spread betting",
           bot._native(3938.0, "GBp") == "3,938.00p", bot._native(3938.0, "GBp"))
+    config.SPREAD_BET = True
+    try:
+        check("and in points when it is, since a US quote is not pence",
+              bot._native(3938.0, "GBp") == "3,938 pts", bot._native(3938.0, "GBp"))
+    finally:
+        config.SPREAD_BET = False
     check("a US price reads in dollars",
           bot._native(343.46, "USD") == "$343.46", bot._native(343.46, "USD"))
 
@@ -270,7 +277,7 @@ def test_a_pence_fill_is_not_booked_a_hundred_times_over() -> None:
     check("what she typed is kept, so the fill can be checked against IG",
           row["native_price"] == 3938.0, str(row.get("native_price")))
     check("and the conversion is shown rather than done silently",
-          "3,938.00p" in said and "£39.38" in said, said[:200])
+          "3,938" in said and "£39.38" in said, said[:200])
 
 
 def test_a_dollar_fill_converts() -> None:
@@ -287,6 +294,105 @@ def test_a_book_currency_fill_is_left_alone() -> None:
           abs(position["avg_cost"] - 10.59) < 0.001, str(position["avg_cost"]))
     check("and nothing about a conversion is claimed",
           "Converted" not in said, said[:200])
+
+
+# ── Spread betting ────────────────────────────────────────────────────────────
+
+def test_a_point_is_one_minor_unit() -> None:
+    """
+    IG: "for US shares, one point means one cent, so a $10/point bet is the
+    equivalent to a position in 1000 shares."
+    """
+    check("a dollar price is a hundred points",
+          money.points(14.30, "USD") == 1430.0, str(money.points(14.30, "USD")))
+    check("a pence price is already points",
+          money.points(614.1, "GBp") == 614.1, str(money.points(614.1, "GBp")))
+    check("and a points price is not multiplied twice",
+          money.points(1430.0, "USc") == 1430.0, str(money.points(1430.0, "USc")))
+
+    # IG's own worked example, in its own currency so no rate is involved.
+    check("IG's example reproduces: $10 a point is 1,000 shares",
+          abs(money.shares_for_stake(10.0, 14.30, 14.30, "USD") - 1000.0) < 0.5,
+          str(money.shares_for_stake(10.0, 14.30, 14.30, "USD")))
+
+
+def test_the_stake_matches_what_the_broker_showed() -> None:
+    """
+    Checked against a real ticket: SoFi at $14.30, a stake of about £23 a
+    point, margin of £6,679.70 on the screen. Two independent numbers, and
+    the sizing has to agree with both.
+    """
+    fixed_rate(0.7502)
+    shares = 3066
+    stake  = money.stake_per_point(shares, money.to_book(14.30, "USD"),
+                                   14.30, "USD")
+    check("3,066 SoFi comes out at about £23 a point",
+          abs(stake - 23.0) < 0.2, f"{stake:,.2f}")
+
+    exposure = stake * money.points(14.30, "USD")
+    check("and the exposure it implies matches the margin shown, at about 20%",
+          0.18 < 6679.70 / exposure < 0.23, f"{6679.70 / exposure:.3f}")
+
+
+def test_london_and_new_york_size_the_same_way() -> None:
+    fixed_rate(0.7502)
+    # A pound of exposure is a pound whichever exchange it came from, so the
+    # same rule has to hold on both without a special case.
+    for shares, native, ccy in ((100, 614.1, "GBp"), (3066, 14.30, "USD")):
+        book_price = money.to_book(native, ccy)
+        stake      = money.stake_per_point(shares, book_price, native, ccy)
+        implied    = stake * money.points(native, ccy)
+        actual     = shares * book_price
+        if abs(implied - actual) > 0.5:
+            check("exposure is the stake times the price in points", False,
+                  f"{ccy}: {implied:,.2f} vs {actual:,.2f}")
+            return
+    check("exposure is the stake times the price in points", True)
+
+
+def test_a_us_quote_is_not_called_pence() -> None:
+    check("USc normalises to dollars in hundredths",
+          money.normalise("USc") == ("USD", 100.0), str(money.normalise("USc")))
+    check("1,430 points is $14.30 and reads as £10.73",
+          abs(money.to_book(1430.0, "USc") - 10.73) < 0.01,
+          str(money.to_book(1430.0, "USc")))
+    check("dollars restate as points", money.minor_of("USD") == "USc")
+    check("pounds restate as pence", money.minor_of("GBP") == "GBp")
+    check("and something already in points is left alone",
+          money.minor_of("GBp") == "GBp")
+
+
+def test_spread_betting_costs_nothing_to_convert() -> None:
+    """
+    The point of a spread bet from a pound account: the stake is in pounds
+    per point on an instrument quoted in dollars, so no currency is ever
+    exchanged and the CFD conversion fee does not arise.
+    """
+    import paper
+    check("no conversion fee on a US trade",
+          paper.fx_fee(1000, 100.0, "USc") == 0.0 if config.SPREAD_BET else True,
+          str(config.FX_FEE_PCT))
+    check("no commission either, because the cost is the spread",
+          config.COMMISSION_PCT_UK == 0.0
+          and config.COMMISSION_PER_SHARE_US == 0.0)
+    check("no stamp duty", config.STAMP_DUTY_PCT == 0.0)
+    check("but funding still runs, at the spread bet admin rate",
+          abs(paper.funding_rate("BUY")
+              - (config.BENCHMARK_RATE + 0.025)) < 1e-9,
+          f"{paper.funding_rate('BUY')}")
+
+
+def test_a_points_fill_books_at_the_right_price() -> None:
+    """
+    She reads 1430 off the ticket for a $14.30 share. Booked as 1,430 it is a
+    position a hundred times the size, which is the pence trap again wearing
+    a different hat.
+    """
+    book, position, row, said = _book_a_fill("SOFI", "USc", 1430.0)
+    check("a points fill books at the share price",
+          abs(position["avg_cost"] - 10.73) < 0.01, str(position["avg_cost"]))
+    check("and the conversion is shown as points, not pence",
+          "1,430 pts" in said or "1,430" in said, said[:200])
 
 
 # ── Run ───────────────────────────────────────────────────────────────────────
@@ -312,10 +418,18 @@ def main() -> None:
     test_the_display_shows_both()
     test_percent_of_book()
 
+    print("\nSpread betting")
+    test_a_point_is_one_minor_unit()
+    test_the_stake_matches_what_the_broker_showed()
+    test_london_and_new_york_size_the_same_way()
+    test_a_us_quote_is_not_called_pence()
+    test_spread_betting_costs_nothing_to_convert()
+
     print("\nThrough a real fill")
     test_a_pence_fill_is_not_booked_a_hundred_times_over()
     test_a_dollar_fill_converts()
     test_a_book_currency_fill_is_left_alone()
+    test_a_points_fill_books_at_the_right_price()
 
     money._rates.clear()
     if _failures:

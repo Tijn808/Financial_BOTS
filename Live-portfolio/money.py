@@ -43,8 +43,14 @@ _SOURCES = (
 
 # Currencies that are really a hundredth of another one. GBp (or GBX) is the
 # pence quote used for most London listings; ZAc and ILA are the same idea.
-_MINOR = {"GBP": 100.0, "ZAR": 100.0, "ILS": 100.0}
-_SUBUNIT = {"GBX": "GBP", "GBP_PENCE": "GBP", "ZAC": "ZAR", "ILA": "ILS"}
+_MINOR = {"GBP": 100.0, "ZAR": 100.0, "ILS": 100.0,
+          "USD": 100.0, "EUR": 100.0}
+_SUBUNIT = {"GBX": "GBP", "GBP_PENCE": "GBP", "ZAC": "ZAR", "ILA": "ILS",
+            # Spread bets are quoted in points, and a point is one minor unit
+            # of whatever the instrument trades in: a cent on a US share, a
+            # penny on a London one. IG shows SoFi as 1430 rather than 14.30,
+            # so the same hazard as pence applies to Wall Street here.
+            "USC": "USD", "EUC": "EUR"}
 
 _lock  = threading.Lock()
 _rates: dict[tuple[str, str], tuple[float, float]] = {}    # (from,to) -> (rate, ts)
@@ -80,9 +86,61 @@ def normalise(currency: str) -> tuple[str, float]:
     # Yahoo writes the pence quote as "GBp": same letters as GBP, different
     # case, hundredth of the value. Case is the only thing telling them apart,
     # which is why this compares exactly rather than folding case first.
-    if code == "GBp":
-        return "GBP", 100.0
+    # Case is the only thing separating GBp from GBP, so these compare
+    # exactly rather than folding case first.
+    if code in ("GBp", "USc", "EUc"):
+        return {"GBp": "GBP", "USc": "USD", "EUc": "EUR"}[code], 100.0
     return upper, 1.0
+
+
+def minor_of(currency: str) -> str:
+    """
+    The points form of a currency: USD -> USc, GBP -> GBp.
+
+    A spread bet is denominated per point, and a point is one minor unit, so
+    this is how an ordinary quote currency is restated in the units the
+    broker's ticket actually shows.
+    """
+    major, per_major = normalise(currency)
+    if per_major != 1.0:
+        return currency          # already in points
+    return {"USD": "USc", "GBP": "GBp", "EUR": "EUc"}.get(major, major)
+
+
+def points(price: float, currency: str) -> float:
+    """
+    A price expressed in points. One point is one minor unit of the quote.
+
+    $14.30 is 1,430 points; 614p is 614 points. This is the number a spread
+    bet is sized against, and the reason a stake works out the same way for a
+    London share and a New York one.
+    """
+    _, per_major = normalise(currency)
+    return price if per_major != 1.0 else price * 100.0
+
+
+def stake_per_point(shares: float, price_in_book: float,
+                    price_native: float, currency: str) -> float:
+    """
+    What a share count is worth as a spread bet, in book currency per point.
+
+    Exposure is the stake times the price in points, so the stake is simply
+    the exposure divided back out. It holds for both markets because the
+    conversion is already inside the book price: a pound of exposure is a
+    pound whichever exchange it came from.
+    """
+    pts = points(price_native, currency)
+    if pts <= 0:
+        return 0.0
+    return abs(shares) * price_in_book / pts
+
+
+def shares_for_stake(stake: float, price_in_book: float,
+                     price_native: float, currency: str) -> float:
+    """The other direction, for anyone who thinks in stake and wants shares."""
+    if price_in_book <= 0:
+        return 0.0
+    return stake * points(price_native, currency) / price_in_book
 
 
 def symbol(currency: str) -> str:

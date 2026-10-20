@@ -638,6 +638,7 @@ def request(
     horizon: str = "",
     full_size: float | None = None,
     clips: int | None = None,
+    stake: float | None = None,
 ) -> dict:
     """
     Put a trade on the queue. Nothing happens to the book yet.
@@ -699,6 +700,10 @@ def request(
             # pence price read as pounds is wrong by a hundred.
             "currency":        currency or "",
             "native_price":    None,
+            # What goes on the ticket. Worked out at request time and stored,
+            # rather than recomputed wherever it is shown, so the number she
+            # reads in the queue is the number she was pinged with.
+            "stake":           round(float(stake), 2) if stake else None,
             # How long this was meant to last. Part of the plan, like the
             # target and the stop, and checked the same way afterwards.
             "horizon":         horizon if horizon in config.HORIZONS else "",

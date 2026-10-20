@@ -137,50 +137,49 @@ ALLOW_SHORTS = True
 # person's working list, not a dumping ground.
 MAX_PENDING_PER_USER = 6
 
-# ── Commission and fees — a FALLBACK ONLY ─────────────────────────────────────
-# The account is an IG CFD account, so these are IG's share CFD charges rather
-# than the per-share schedule a US broker would use. They are a fallback: /fill
-# takes the real number off the confirmation, and when it is given none of this
-# is used. Anything produced here is labelled an estimate wherever it appears,
-# and /reconcile squares the book against the account afterwards.
+# ── What IG actually charges ──────────────────────────────────────────────────
+# The account is an IG SPREAD BETTING account, not CFDs and not share dealing.
+# That changes both the sizing and the costs, and it changes them in opposite
+# directions from what you would guess.
 #
-# Figures from ig.com/uk/charges and IG's share CFD help pages, checked
-# 19 October 2026. IG changes these, so they are worth re-reading occasionally.
+# Positions are a stake per point rather than a number of shares, and a point
+# is one minor unit of the quote: a cent on a US share, a penny on a London
+# one. IG's own example is that $10 a point is a 1,000 share position.
+SPREAD_BET = True
 
-# UK shares: a percentage of consideration, with a minimum per deal. IG quotes
-# 0.10% for FTSE 350 names and 0.35% outside it. The book does not know index
-# membership, so it uses the cheaper rate and under-estimates a small cap
-# rather than over-estimating everything.
-COMMISSION_PCT_UK = 0.0010
-COMMISSION_MIN_UK = 10.00        # GBP, online
+# Costs are a FALLBACK. /fill takes the real number off the confirmation, and
+# when it is given none of this is used. Figures checked against ig.com on
+# 20 October 2026.
 
-# US shares: two cents a share, with a minimum per deal.
-COMMISSION_PER_SHARE_US = 0.02
-COMMISSION_MIN_US       = 15.00  # USD, online
+# There is no commission on a spread bet. The cost is the spread, and the
+# spread needs no modelling here at all: it is already inside whatever price
+# she actually got, so charging for it again would be counting it twice.
+COMMISSION_PCT_UK       = 0.0
+COMMISSION_MIN_UK       = 0.0
+COMMISSION_PER_SHARE_US = 0.0
+COMMISSION_MIN_US       = 0.0
 
-# The one that actually costs money here. IG converts at 0.8% whenever a trade
-# is denominated in anything other than the account currency, charged on the
-# way in and again on the way out. On a £25,000 US position that is £200 each
-# way against roughly £12 of commission, so it dwarfs everything else on this
-# page and is the main reason a US trade has to clear a wider bar than a UK one
-# before it is worth doing.
-FX_FEE_PCT = 0.008
+# No conversion either, and this is the part worth knowing. A spread bet is
+# denominated in pounds per point on an instrument quoted in dollars, so no
+# currency is ever exchanged. The 0.8% each way that a CFD account would pay
+# on a US trade simply does not arise.
+FX_FEE_PCT = 0.0
 
-# CFDs are not a transfer of title, so no stamp duty. This is the one place the
-# account type changes the cost rather than just the rate: on a share dealing
-# account a UK purchase would pay 0.5% here.
+# No stamp duty, and in the UK no capital gains tax either. Neither is
+# modelled; both are zero for this account type.
 STAMP_DUTY_PCT = 0.0
 
-# Overnight funding, charged on positions held past 22:00 UK. A CFD long is a
-# borrowed position, so it pays to be held — not the same thing as the short
-# borrow below, and it applies to ordinary longs that a cash account holds for
-# free. IG charges the relevant interbank rate plus 3% admin on shares. The
-# benchmark is not published per asset and moves, so it is a setting rather
-# than a constant and is deliberately approximate.
-OVERNIGHT_ADMIN_PCT = 0.03
+# Overnight funding still applies, and is the main running cost. IG's admin
+# fee is 2.5% on spread bets, against 3% on CFDs.
+OVERNIGHT_ADMIN_PCT = 0.025
 BENCHMARK_RATE      = 0.04       # roughly SONIA/SOFR; re-check if rates move
 
-# Kept so a non-IG account could be modelled without rewriting the maths.
+# Below this, a stake is likely under IG's minimum for the instrument. The
+# real minimum is per market and not published in bulk, so this only prompts
+# somebody to check rather than refusing anything.
+MIN_STAKE_WARN = 0.50
+
+# Kept so another account type could be modelled without rewriting the maths.
 COMMISSION_FLAT    = 0.0
 COMMISSION_MAX_PCT = 0.0
 

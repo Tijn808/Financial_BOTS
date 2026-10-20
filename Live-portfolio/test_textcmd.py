@@ -50,6 +50,10 @@ def _standard_book_size() -> None:
     config.MAX_POSITION_USD       = 25_000.0
     config.MAX_GROSS_EXPOSURE_USD = 150_000.0
     config.MAX_TRADES_PER_USER_PER_DAY = 25
+    # These fixtures quote in whole currency units. Spread betting quotes in
+    # points, which is a fact about IG's ticket rather than about the book, so
+    # it is pinned off here and exercised on its own in test_money.py.
+    config.SPREAD_BET = False
 
 
 def install(tmp: Path) -> None:
