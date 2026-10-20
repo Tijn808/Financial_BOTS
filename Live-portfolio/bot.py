@@ -2036,18 +2036,19 @@ async def _size_autocomplete(interaction: discord.Interaction, current: str):
 
 
 
-@client.tree.command(name="buy", description="Request a buy — no price, she fills it")
+@client.tree.command(
+    name="buy",
+    description="Open a position. You give the size and the plan, she gets the price.")
 @app_commands.describe(
-    ticker="Ticker symbol, e.g. AAPL",
-    note="Why. / will do if you really have nothing to say.",
-    size="How big. The unit below says what this number means.",
-    unit="What the size is in.",
-    target="Where you take profit.",
-    stop="Where you admit you were wrong.",
-    horizon="How long you mean to hold it.",
-    portion="What share of a FULL POSITION this is (not of the book): 100 for "
-            "all of it, 50 for half.",
-    limit="Optional — the most you will pay. Omitted means at market.",
+    ticker="Which one. AAPL for New York, BP.L for London.",
+    note="Why you are doing it. A / will do if you have nothing to add.",
+    size="Just the number. The unit below says what it means.",
+    unit="Read this one first. Percent of the book is the easy one.",
+    target="Take profit, IN POINTS as the ticket shows: 350 means $3.50.",
+    stop="Where you are wrong, IN POINTS: 280 means $2.80. The losing side.",
+    horizon="How long you mean to hold. /review tells you whether you did.",
+    portion="The WHOLE position or part of it? 100 = all, 50 = half, 25 = a quarter.",
+    limit="Optional. Most you will pay, IN POINTS. Blank means at market.",
 )
 @app_commands.choices(horizon=_HORIZON_CHOICES, unit=_UNIT_CHOICES)
 async def slash_buy(interaction: discord.Interaction, ticker: str, note: str,
@@ -2106,12 +2107,11 @@ async def slash_buy(interaction: discord.Interaction, ticker: str, note: str,
     name="add",
     description="Add to something you already hold — the plan carries over")
 @app_commands.describe(
-    ticker="Which position to add to",
+    ticker="Which position to add to. It must already have a plan.",
     note="Why you are adding.",
-    size="Optional — leave it out and it adds the same share again.",
+    size="Optional. Leave it blank and it adds the same share as last time.",
     unit="What the size is in, if you gave one.",
-    portion="Optional — what share of a full position this adds. Defaults to "
-            "the same as last time.",
+    portion="Optional. Share of a full position this adds. Defaults to last time's.",
 )
 @app_commands.choices(unit=_UNIT_CHOICES)
 @app_commands.autocomplete(ticker=_held_autocomplete)
@@ -2176,17 +2176,19 @@ async def slash_add(interaction: discord.Interaction, ticker: str, note: str,
                    plan.get("horizon") or "", share)
 
 
-@client.tree.command(name="sell", description="Request a sell — no price, she fills it")
+@client.tree.command(
+    name="sell",
+    description="Sell, or open a short. You give the size, she gets the price.")
 @app_commands.describe(
-    ticker="Ticker symbol",
-    note="Why. / will do if you really have nothing to say.",
-    size="How big. The unit below says what this number means.",
-    unit="What the size is in.",
-    limit="Optional — the least you will accept. Omitted means at market.",
-    target="Optional — where you take profit, if this opens a short.",
-    stop="Optional — where you cut, if this opens a short.",
-    horizon="Optional — how long you mean to hold it. /review checks.",
-    portion="Optional — what share of a full position this is.",
+    ticker="Which one. Selling more than is held opens a short.",
+    note="Why you are doing it. A / will do if you have nothing to add.",
+    size="Just the number. The unit below says what it means.",
+    unit="Read this one first. Percent of the book is the easy one.",
+    limit="Optional. Least you will accept, IN POINTS. Blank means at market.",
+    target="Optional. Take profit, IN POINTS: 350 means $3.50. For a short.",
+    stop="Optional. Where you are wrong, IN POINTS. For a short.",
+    horizon="Optional. How long you mean to hold it.",
+    portion="Optional. Share of a full position: 100 = all of it, 50 = half.",
 )
 @app_commands.choices(horizon=_HORIZON_CHOICES, unit=_UNIT_CHOICES)
 @app_commands.autocomplete(ticker=_held_autocomplete)
