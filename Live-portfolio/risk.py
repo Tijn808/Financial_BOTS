@@ -41,6 +41,26 @@ def _share_of_book(value: float) -> str:
     return f"{value / base * 100:,.1f}%"
 
 
+def _ticket(price: float | None, currency: str = "") -> str:
+    """
+    A price written the way it was typed in.
+
+    Every price a person enters is in ticket points, so a refusal that
+    answers in pounds restates their own number in different units and reads
+    as a second mistake on top of the first. "A stop at 2.80" when they typed
+    280 is how somebody concludes the bot is broken.
+    """
+    if price is None:
+        return "—"
+    if not config.SPREAD_BET:
+        return f"{price:,.2f}"
+    # Everything reaching here is already in book money, and a book price is
+    # a hundredth of a point whatever the instrument is quoted in. Reading
+    # the instrument's own currency instead left a £2.50 target printed as
+    # "2 pts", which is worse than the pounds it replaced.
+    return f"{money.points(price, config.BOOK_CURRENCY):,.0f} pts"
+
+
 def _money(value: float) -> str:
     """An amount in whatever the book is actually denominated in."""
     return f"{money.symbol(config.BOOK_CURRENCY)}{value:,.2f}"
@@ -91,7 +111,7 @@ def check_request(
     if basis < config.MIN_PRICE_USD:
         return Decision(
             False,
-            f"**${ticker}** is around {basis:,.4f} — below the "
+            f"**${ticker}** is around {_ticket(basis, currency)} — below the "
             f"{_money(config.MIN_PRICE_USD)} floor this book trades.",
         )
 
@@ -101,16 +121,18 @@ def check_request(
         if target and ((target <= basis) if long_side else (target >= basis)):
             return Decision(
                 False,
-                f"A target of {target:,.2f} is "
-                f"{'below' if long_side else 'above'} the {basis:,.2f} you would "
+                f"A target of {_ticket(target, currency)} is "
+                f"{'below' if long_side else 'above'} the "
+                f"{_ticket(basis, currency)} you would "
                 f"{'buy' if long_side else 'sell'} at. Targets go in the "
                 "direction you expect it to move.",
             )
         if stop and ((stop >= basis) if long_side else (stop <= basis)):
             return Decision(
                 False,
-                f"A stop at {stop:,.2f} is already "
-                f"{'above' if long_side else 'below'} the {basis:,.2f} you would "
+                f"A stop at {_ticket(stop, currency)} is already "
+                f"{'above' if long_side else 'below'} the "
+                f"{_ticket(basis, currency)} you would "
                 f"{'buy' if long_side else 'sell'} at — it would trigger "
                 "immediately. Stops go the other way.",
             )
@@ -169,13 +191,13 @@ def check_request(
                      + paper.fx_fee(quantity, basis, currency))
         free      = account.cash - spoken_for
         if notional + fee > free:
-            detail = (f"The book holds {account.cash:,.2f}"
-                      + (f", but {spoken_for:,.2f} of that is already promised to "
-                         f"{queued['requests']} request(s) waiting, leaving "
-                         f"**{free:,.2f}**" if spoken_for else "")
+            detail = (f"The book holds {_money(account.cash)}"
+                      + (f", but {_money(spoken_for)} of that is already "
+                         f"promised to {queued['requests']} request(s) waiting, "
+                         f"leaving **{_money(free)}**" if spoken_for else "")
                       + ".")
             affordable = int(max(free - fee, 0) // basis)
-            suggestion = (f" At about {basis:,.2f} that is room for "
+            suggestion = (f" At about {_ticket(basis, currency)} that is room for "
                           f"{affordable:,.0f} share(s)." if affordable
                           else " There is no room for this one until something "
                                "fills or is cancelled.")

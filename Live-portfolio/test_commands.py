@@ -551,8 +551,10 @@ def test_request_and_fill(tmp: Path) -> None:
     check("/buy offers a confirmation", bool(i.views), i.text())
     check("it shows the market price", "345" in i.text(), i.text())
     check("it shows the plan back", "target" in i.text(), i.text())
-    check("it says the fill price is not yet known",
-          "fill price" in i.text(), i.text())
+    check("it says the price is not settled until she fills it",
+          "whatever she actually gets" in i.text(), i.text())
+    check("and that pressing the button is what commits it",
+          "Nothing happens until you press" in i.text(), i.text())
     check("nothing is queued before confirming", paper.pending() == [])
 
     inner = press(i, "Request it")
@@ -1036,6 +1038,44 @@ def _field(interaction, name):
     return ""
 
 
+def test_opening_a_short_needs_a_plan_too(tmp: Path) -> None:
+    """
+    Selling more than is held opens a position, so it wants the plan /buy
+    insists on. Selling into a long does not: that is the end of a plan
+    rather than the start of one, and asking for a target on the way out
+    makes no sense.
+    """
+    print("\nshorting needs a plan as well")
+    install(tmp)
+    original_short, original_plan = config.ALLOW_SHORTS, config.REQUIRE_PLAN
+    config.ALLOW_SHORTS = True
+    try:
+        fill(request(1, "Ava", "AAPL", 10, note="long"), 345.0)
+        config.REQUIRE_PLAN = True
+
+        i = run("sell", StubInteraction(1, "Ava"), ticker="AAPL", note="out",
+                size=10.0, unit="quantity")
+        check("closing a long asks for nothing extra", bool(i.views), i.text()[:160])
+
+        i = run("sell", StubInteraction(1, "Ava"), ticker="AAPL", note="x",
+                size=25.0, unit="quantity")
+        check("selling past it into a short does ask",
+              "opening a position" in i.text(), i.text()[:200])
+        check("and says how big the short would be",
+              "short of 15" in i.text(), i.text()[:200])
+        check("and points at /close for simply getting out",
+              "/close" in i.text(), i.text()[:260])
+        check("nothing queued from the refusal",
+              not any(e["quantity"] == 25 for e in paper.pending()))
+
+        i = run("sell", StubInteraction(1, "Ava"), ticker="AAPL", note="x",
+                size=25.0, unit="quantity", target=200.0, stop=400.0,
+                horizon="swing")
+        check("with a plan the short goes through", bool(i.views), i.text()[:200])
+    finally:
+        config.ALLOW_SHORTS, config.REQUIRE_PLAN = original_short, original_plan
+
+
 def test_the_cash_line_knows_what_is_already_held(tmp: Path) -> None:
     """
     It never checked. Every sell was treated as money coming in, so opening a
@@ -1057,8 +1097,9 @@ def test_the_cash_line_knows_what_is_already_held(tmp: Path) -> None:
               "owed back" in cash, cash)
         check("and does not dress it up as a share of the book",
               "of the book" not in cash, cash)
-        check("the equity is called out as unchanged",
-              "unchanged" in _field(i, "Book"), _field(i, "Book"))
+        check("the equity is called out as not moving",
+              "does not change" in _field(i, "The whole book"),
+              _field(i, "The whole book"))
 
         fill(request(1, "Ava", "AAPL", 10, note="in"), 345.0)
         i = run("sell", StubInteraction(1, "Ava"), ticker="AAPL", note="x",
@@ -2281,6 +2322,7 @@ if __name__ == "__main__":
         test_horizon_is_part_of_the_plan(root)
         test_overrunning_a_horizon_is_noticed(root)
         test_closing_early_is_not_a_failure(root)
+        test_opening_a_short_needs_a_plan_too(root)
         test_the_cash_line_knows_what_is_already_held(root)
         test_a_short_does_not_move_the_equity(root)
         test_any_share_from_a_sliver_to_the_lot(root)

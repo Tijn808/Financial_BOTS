@@ -923,19 +923,23 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
         color = COLORS["refused"] if decision.warning else
                 (COLORS["buy"] if side == "BUY" else COLORS["sell"]),
     )
-    embed.add_field(name="At",
-                    value=(_native(said_limit, native) if said_limit else "market"),
-                    inline=True)
-    embed.add_field(name="Market now",
-                    value=(f"{_native(raw, native)}\n{_usd(market)}"
-                           if native_differs else _usd(market)), inline=True)
     embed.add_field(
-        name  = "This trade",
-        value = f"{_usd(value)}\n**{_share(value, equity)}** of the book"
+        name  = "Price you get",
+        value = (f"{_native(said_limit, native)} at best"
+                 if said_limit else "whatever the market is"),
+        inline=True)
+    embed.add_field(
+        name  = "It is trading at",
+        value = (f"{_native(raw, native)}\n_= {_usd(market)} a unit_"
+                 if native_differs else _usd(market)),
+        inline=True)
+    embed.add_field(
+        name  = "You are risking",
+        value = f"{_usd(value)} of exposure\n**{_share(value, equity)}** of the book"
                 + _cap_note(value, equity, config.MAX_ORDER_PCT),
         inline=True)
     embed.add_field(
-        name  = f"${ticker} after this",
+        name  = f"You would then hold",
         value = (f"{_position_word(after)}\n"
                  f"**{_share(abs(after) * (market or basis or 0), equity)}** of the book"
                  + _cap_note(abs(after) * (market or basis or 0), equity,
@@ -966,8 +970,8 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
     # Equity is the number that does not lie about a short, so it is said
     # beside the cash rather than left to be inferred from it.
     embed.add_field(
-        name  = "Book",
-        value = _usd(equity) + ("\n_unchanged by opening a short_"
+        name  = "The whole book",
+        value = _usd(equity) + ("\n_a short does not change this_"
                                 if raised else ""),
         inline=True)
 
@@ -989,7 +993,8 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
                 real = None
         if real and abs(real - decision.quantity) > decision.quantity * 0.02:
             line += f"\n_same money as about {real:,.0f} shares outright_"
-        embed.add_field(name="Size on the ticket", value=line, inline=True)
+        embed.add_field(name="What Jodie puts on the ticket", value=line,
+                        inline=True)
 
     # How far in this takes them. Said as a share of a full position, which
     # is how the size was given and how people talk about it, rather than as
@@ -1009,7 +1014,7 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
             line += f"\n**{_portion_pct(after - 100)} past full**"
         else:
             line += "\n**this fills it**"
-        embed.add_field(name="Building the position", value=line, inline=True)
+        embed.add_field(name="How far in this gets you", value=line, inline=True)
 
     if target or stop or horizon:
         plan = []
@@ -1019,13 +1024,15 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
             plan.append(f"stop {_native(said_stop, native)}")
         if horizon:
             plan.append(f"**{paper.horizon_label(horizon)}**")
-        embed.add_field(name="Your plan", value=" · ".join(plan), inline=True)
+        embed.add_field(name="The plan you stated", value=" · ".join(plan),
+                        inline=True)
     if decision.note:
         embed.add_field(name="Adjusted", value=decision.note, inline=False)
     if decision.warning:
         embed.add_field(name="⚠️ Read this twice", value=decision.warning, inline=False)
     embed.set_footer(
-        text="this goes on the queue; the fill price is whatever is actually got"
+        text="Nothing happens until you press the button. Then it waits on "
+             "Jodie, and the price is whatever she actually gets."
     )
 
     return decision, embed, dict(
@@ -2221,6 +2228,26 @@ async def slash_sell(interaction: discord.Interaction, ticker: str, note: str,
     if problem:
         await interaction.followup.send(problem, ephemeral=True)
         return
+
+    # Selling more than is held opens a short, and opening a short is opening
+    # a position, so it wants the same plan /buy insists on. Selling into a
+    # long does not: that is the end of a plan rather than the start of one,
+    # and asking for a target on the way out makes no sense.
+    held = await asyncio.to_thread(
+        lambda: paper.Book().position_size(ticker))
+    opening = size - min(size, max(0.0, held))
+    missing = [name for name, value in
+               (("stop", stop), ("target", target), ("horizon", horizon))
+               if not value]
+    if config.REQUIRE_PLAN and opening > 0 and missing and not plan:
+        await interaction.followup.send(
+            f"That opens a short of {opening:,.0f} **${ticker.upper().lstrip('$')}**, "
+            f"which is opening a position. Missing: **{', '.join(missing)}**."
+            "\n\nA short with no stop is the one that can keep going against "
+            "you. `/close` takes a position off without any of this.",
+            ephemeral=True)
+        return
+
     await _propose(interaction, ticker, "SELL", size, limit, target,
                    stop, note, horizon, portion)
 

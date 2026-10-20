@@ -661,6 +661,81 @@ def test_percent_of_the_book_has_an_upper_end() -> None:
         check("and nothing is queued", paper.pending() == [])
 
 
+def test_a_refusal_answers_in_the_numbers_that_were_typed() -> None:
+    """
+    Every price a person enters is in ticket points. A refusal that answers
+    in pounds restates their own number in different units and reads as a
+    second mistake on top of the first: "a stop at 2.80" when they typed 280
+    is how somebody concludes the bot is broken.
+    """
+    import test_commands as T
+    import feed
+
+    with tempfile.TemporaryDirectory() as tmp:
+        T.install(Path(tmp))
+        config.SPREAD_BET = True
+        fixed_rate(0.7502)
+        feed.quote_or_none = lambda t: feed.Quote("FISN", 2.90, "stub", 0.0, "USD")
+        feed.marks = lambda ts: {t.upper(): 2.90 for t in ts}
+        try:
+            i = T.run("buy", T.StubInteraction(1, "A"), ticker="FISN", note="x",
+                      size=5.0, unit="percent", target=250.0, stop=200.0,
+                      horizon="swing", portion=100.0)
+            said = i.text()
+            check("a target is quoted back in points",
+                  "250 pts" in said, said[:200])
+            check("and so is the price it is being judged against",
+                  "290 pts" in said, said[:200])
+            check("with no pounds-and-pence version to confuse it",
+                  "2.50" not in said and "2.90" not in said, said[:200])
+
+            i = T.run("buy", T.StubInteraction(1, "A"), ticker="FISN", note="x",
+                      size=5.0, unit="percent", target=400.0, stop=320.0,
+                      horizon="swing", portion=100.0)
+            check("a stop is quoted back in points too",
+                  "320 pts" in i.text(), i.text()[:200])
+        finally:
+            config.SPREAD_BET = False
+            T._standard_book_size()
+
+
+def test_the_confirmation_says_what_each_number_is() -> None:
+    """
+    The labels are read by somebody deciding whether to press the button.
+    "At" and "Book" assume you already know what they refer to.
+    """
+    import test_commands as T
+    import feed
+
+    with tempfile.TemporaryDirectory() as tmp:
+        T.install(Path(tmp))
+        config.SPREAD_BET = True
+        fixed_rate(0.7502)
+        feed.quote_or_none = lambda t: feed.Quote("FISN", 2.90, "stub", 0.0, "USD")
+        feed.marks = lambda ts: {t.upper(): 2.90 for t in ts}
+        try:
+            i = T.run("buy", T.StubInteraction(1, "A"), ticker="FISN", note="x",
+                      size=5.0, unit="percent", target=400.0, stop=200.0,
+                      horizon="swing", portion=100.0)
+            names = [f.name for f in i.embeds[-1].fields]
+            for wanted in ("Price you get", "It is trading at", "You are risking",
+                           "You would then hold", "The whole book",
+                           "What Jodie puts on the ticket",
+                           "How far in this gets you", "The plan you stated"):
+                if wanted not in names:
+                    check("every box on the confirmation says what it is",
+                          False, f"missing {wanted!r} from {names}")
+                    break
+            else:
+                check("every box on the confirmation says what it is", True)
+
+            check("and the footer says nothing is committed yet",
+                  "Nothing happens until you press" in i.text(), i.text()[-200:])
+        finally:
+            config.SPREAD_BET = False
+            T._standard_book_size()
+
+
 # ── Run ───────────────────────────────────────────────────────────────────────
 
 def main() -> None:
@@ -701,6 +776,10 @@ def main() -> None:
     test_sizing_by_percent_of_the_book()
     test_the_stake_is_always_on_the_confirmation()
     test_percent_of_the_book_has_an_upper_end()
+
+    print("\nWhat people read while placing a trade")
+    test_a_refusal_answers_in_the_numbers_that_were_typed()
+    test_the_confirmation_says_what_each_number_is()
 
     print("\nThrough a real fill")
     test_a_pence_fill_is_not_booked_a_hundred_times_over()
