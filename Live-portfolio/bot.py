@@ -2067,7 +2067,7 @@ async def slash_sell(interaction: discord.Interaction, ticker: str, note: str,
 @app_commands.describe(
     ticker="Ticker to close",
     limit="Optional limit price",
-    note="Optional — why you are closing it",
+    note="Why you are getting out. Required — / will do.",
 )
 @app_commands.autocomplete(ticker=_held_autocomplete)
 async def slash_close(interaction: discord.Interaction, ticker: str, note: str,
