@@ -215,9 +215,11 @@ class StubAuthor:
 
 
 class StubMessage:
-    def __init__(self, mid, content, *, author=None, hours_ago=0.0):
+    def __init__(self, mid, content, *, author=None, hours_ago=0.0,
+                 mentions=None):
         self.id         = mid
         self.content    = content
+        self.mentions   = mentions or []
         self.author     = author or StubAuthor()
         self.type       = discord.MessageType.default
         self.created_at = datetime.now(timezone.utc) - timedelta(hours=hours_ago)
@@ -257,10 +259,17 @@ class StubChannel:
 class FakeBot(bot.PaperBot):
     """The real methods, with the Discord plumbing replaced."""
 
+    class _Me:
+        id = 999_000
+
     def __init__(self, channel, reading=True):
         self._channel      = channel
         self.reading_text  = reading
         self.closed        = False
+
+    @property
+    def user(self):
+        return FakeBot._Me()
 
     @property
     def loop(self):
@@ -538,6 +547,81 @@ def test_no_probe_once_it_is_already_listening(tmp: Path) -> None:
     _catch_up(channel, reading=True)
     check("a bot already reading text does not go looking",
           channel.pages == 1, f"{channel.pages} history calls")
+
+
+def test_a_mention_is_not_evidence_the_intent_is_on(tmp: Path) -> None:
+    """
+    Discord hands over the content of a message that mentions the bot whether
+    or not the intent is granted. Counting those said the intent was on when
+    it was off, the gateway refused it on the next start, the refusal cleared
+    the flag, and the probe turned it straight back on. The bot crash-looped
+    out of two mechanisms each doing its own job correctly.
+    """
+    install(tmp)
+    paper.mark_online(500)
+    paper.set_content_intent(False)
+
+    me = FakeBot._Me()
+    channel = StubChannel([
+        StubMessage(600, "<@999000> what is the book at", mentions=[me],
+                    hours_ago=1),
+        StubMessage(601, "<@999000> thanks", mentions=[me], hours_ago=1),
+    ])
+    client = _catch_up(channel, reading=False)
+    check("messages aimed at the bot prove nothing",
+          not paper.content_intent_ok(), "the flag was turned on by a mention")
+    check("so it does not restart on the strength of them", not client.closed)
+
+
+def test_ordinary_text_is_evidence(tmp: Path) -> None:
+    install(tmp)
+    paper.mark_online(500)
+    paper.set_content_intent(False)
+    me = FakeBot._Me()
+    channel = StubChannel([
+        StubMessage(600, "<@999000> hello", mentions=[me], hours_ago=1),
+        StubMessage(601, "anyone watching NVDA", hours_ago=1),
+    ])
+    client = _catch_up(channel, reading=False)
+    check("a message not aimed at the bot does prove it",
+          paper.content_intent_ok(), "the flag stayed off")
+    check("and it hands over to a start that can listen", client.closed)
+
+
+def test_a_refusal_outranks_the_probe(tmp: Path) -> None:
+    """
+    The gateway turning us down is the only direct evidence there is. Without
+    this the probe simply undoes it and the loop starts again.
+    """
+    install(tmp)
+    paper.mark_online(500)
+    paper.note_content_refused()
+    check("a refusal is remembered", paper.content_intent_refused())
+    check("and it clears the flag", not paper.content_intent_ok())
+
+    channel = StubChannel([StubMessage(600, "anyone watching NVDA", hours_ago=1)])
+    client = _catch_up(channel, reading=False)
+    check("readable text does not undo a refusal",
+          not paper.content_intent_ok(), "the probe turned it back on")
+    check("and nothing restarts", not client.closed)
+
+
+def test_a_refusal_does_not_last_forever(tmp: Path) -> None:
+    """Otherwise switching it on in the portal would never be noticed."""
+    install(tmp)
+    paper.note_content_refused()
+    with paper._lock:
+        data = paper.load()
+        data["message_content_refused_at"] = (
+            datetime.now(timezone.utc) - timedelta(hours=48)).isoformat()
+        paper.save(data)
+    check("an old refusal stops counting", not paper.content_intent_refused())
+
+    paper.mark_online(500)
+    channel = StubChannel([StubMessage(600, "anyone watching NVDA", hours_ago=1)])
+    _catch_up(channel, reading=False)
+    check("so the intent can be picked up once it really is on",
+          paper.content_intent_ok())
 
 
 def test_mark_never_walks_backwards(tmp: Path) -> None:
@@ -1156,6 +1240,10 @@ def main() -> None:
         test_it_notices_the_intent_with_nothing_new_to_read,
         test_the_probe_does_not_replay_old_requests,
         test_no_probe_once_it_is_already_listening,
+        test_a_mention_is_not_evidence_the_intent_is_on,
+        test_ordinary_text_is_evidence,
+        test_a_refusal_outranks_the_probe,
+        test_a_refusal_does_not_last_forever,
         test_mark_never_walks_backwards,
         test_absence_survives_a_broken_timestamp,
     ]

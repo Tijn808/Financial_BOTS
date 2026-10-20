@@ -227,9 +227,16 @@ def main() -> int:
         recent = []
     # 0 is an ordinary message and 19 is an inline reply; both are a person
     # typing. Anything else is a join notice or a system message.
+    #
+    # Messages that mention the bot are excluded, and that exclusion is the
+    # whole point: Discord hands over their content whether or not the intent
+    # is granted, so counting them reports the intent as on when it is off.
+    me_id = str(me["id"])
     theirs = [m for m in recent if isinstance(m, dict)
               and not m.get("author", {}).get("bot")
-              and m.get("type") in (0, 19)]
+              and m.get("type") in (0, 19)
+              and not any(u.get("id") == me_id for u in m.get("mentions", []))
+              and f"<@{me_id}>" not in (m.get("content") or "")]
     if not config.TEXT_REQUESTS:
         note("TEXT_REQUESTS is off — nothing typed while the bot is away is "
              "recoverable, by design")

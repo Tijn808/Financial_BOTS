@@ -94,6 +94,9 @@ _EMPTY: dict = {
     # so this cannot be guessed at startup — it is probed once connected and
     # remembered, and the next start is the one that can rely on it.
     "message_content_ok":   None,
+    # When the gateway last refused the privileged intent. Direct evidence,
+    # and it outranks anything inferred from reading messages.
+    "message_content_refused_at": "",
 }
 
 
@@ -1340,6 +1343,28 @@ def cancel_all(user_id: int) -> list[dict]:
 def content_intent_ok() -> bool:
     """Did the last run find that message text comes through? Unknown is no."""
     return bool(load().get("message_content_ok"))
+
+
+def content_intent_refused(within_hours: float = 24.0) -> bool:
+    """Did the gateway turn us down recently? Then stop guessing otherwise."""
+    when = load().get("message_content_refused_at") or ""
+    if not when:
+        return False
+    try:
+        then = datetime.fromisoformat(when)
+    except ValueError:
+        return False
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - then).total_seconds() < within_hours * 3600
+
+
+def note_content_refused() -> None:
+    with _lock:
+        data = load()
+        data["message_content_ok"] = False
+        data["message_content_refused_at"] = _now()
+        save(data)
 
 
 def set_content_intent(ok: bool) -> None:

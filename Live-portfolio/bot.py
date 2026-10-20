@@ -1309,7 +1309,26 @@ class PaperBot(discord.Client):
         if not theirs:
             return self.reading_text      # nothing to learn from; trust the flag
 
-        readable = any(m.content for m in theirs)
+        # Discord hands over the content of a message that mentions the bot
+        # whether or not the intent is granted, so those are no evidence at
+        # all. Counting them said the intent was on when it was not, the
+        # gateway refused it on the next start, the refusal cleared the flag,
+        # and the probe turned it straight back on: a restart loop built out
+        # of two mechanisms each doing its own job correctly.
+        me = self.user
+        plain = [m for m in theirs
+                 if not (me and (me in getattr(m, "mentions", [])
+                                 or f"<@{me.id}>" in (m.content or "")))]
+        if not plain:
+            return self.reading_text
+
+        readable = any(m.content for m in plain)
+
+        # A refusal from the gateway is the only direct evidence there is, and
+        # it outranks a guess made from message text.
+        if readable and await asyncio.to_thread(paper.content_intent_refused):
+            return self.reading_text
+
         await asyncio.to_thread(paper.set_content_intent, readable)
 
         if readable and not self.reading_text:
@@ -3813,7 +3832,7 @@ if __name__ == "__main__":
         # been switched off. Forget it and exit; the next start comes up
         # without it and works, minus live text requests. Refusing to run at
         # all over an optional feature would be the wrong trade.
-        paper.set_content_intent(False)
+        paper.note_content_refused()
         raise SystemExit(
             "Discord refused the Message Content intent, so it is no longer "
             "enabled for this application.\n"
