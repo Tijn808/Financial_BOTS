@@ -801,7 +801,7 @@ def _portion_pct(share: float) -> str:
     return f"{share:,.0f}%" if abs(share - round(share)) < 0.05 else f"{share:,.1f}%"
 
 
-async def _resolve_size(ticker: str, size: float | None, unit: str,
+async def _resolve_size(ticker: str, size: float | None, unit: str = "percent",
                         plan: dict | None = None) -> tuple[float | None, str]:
     """
     Work out how big the trade is, from a number and the unit it is in.
@@ -846,8 +846,11 @@ async def _resolve_size(ticker: str, size: float | None, unit: str,
 
     quote = await asyncio.to_thread(feed.quote_or_none, ticker)
     if quote is None:
-        return None, (f"No price for **${ticker}**, so a {'stake' if stake else 'pound'} "
-                      "amount cannot be turned into a size. Give `quantity` instead.")
+        return None, (f"There is no price for **${ticker}** at the moment, so "
+                      "a percent of the book cannot be turned into a size.\n\n"
+                      "Check the ticker is right. London names end in `.L`, "
+                      "like `BP.L`. If it is right and still unpriced, "
+                      "`/mark` can set one by hand.")
 
     unit = quote.in_book
     if unit <= 0:
@@ -861,8 +864,8 @@ async def _resolve_size(ticker: str, size: float | None, unit: str,
 
     size = round(size)
     if size < 1:
-        return None, ("That works out at less than one unit. Try a larger "
-                      f"{'stake' if stake else 'amount'}.")
+        return None, (f"{size:,.2f}% of the book is less than one unit of "
+                      f"**${ticker}**. Try a larger percent.")
     return float(size), ""
 
 
@@ -2081,18 +2084,17 @@ async def _size_autocomplete(interaction: discord.Interaction, current: str):
 @app_commands.describe(
     ticker="Which one. AAPL for New York, BP.L for London.",
     note="Why you are doing it. A / will do if you have nothing to add.",
-    size="Just the number. The unit below says what it means.",
-    unit="Read this one first. Percent of the book is the easy one.",
+    size="How big, as a percent of the book. 2 means two percent of the book.",
     target="Take profit, IN POINTS as the ticket shows: 350 means $3.50.",
     stop="Where you are wrong, IN POINTS: 280 means $2.80. The losing side.",
     horizon="How long you mean to hold. /review tells you whether you did.",
-    portion="The WHOLE position or part of it? 100 = all, 50 = half, 25 = a quarter.",
+    portion="Optional. Only if buying in stages: 50 means half now, half later.",
     limit="Optional. Most you will pay, IN POINTS. Blank means at market.",
 )
-@app_commands.choices(horizon=_HORIZON_CHOICES, unit=_UNIT_CHOICES)
+@app_commands.choices(horizon=_HORIZON_CHOICES)
 async def slash_buy(interaction: discord.Interaction, ticker: str, note: str,
-                    size: float, unit: str, portion: float, target: float,
-                    stop: float, horizon: str,
+                    size: float, target: float, stop: float, horizon: str,
+                    portion: float | None = None,
                     limit: float | None = None):
     # Required rather than optional, and deliberately not validated beyond
     # being present. The point is not the sentence, it is being made to stop
@@ -2121,7 +2123,7 @@ async def slash_buy(interaction: discord.Interaction, ticker: str, note: str,
         # not what the position is, and copying it forward would make every
         # tranche claim the share the first one had.
 
-    size, problem = await _resolve_size(ticker, size, unit, plan)
+    size, problem = await _resolve_size(ticker, size, "percent", plan)
     if problem:
         await interaction.followup.send(problem, ephemeral=True)
         return
@@ -2151,14 +2153,12 @@ async def slash_buy(interaction: discord.Interaction, ticker: str, note: str,
 @app_commands.describe(
     ticker="Which position to add to. It must already have a plan.",
     note="Why you are adding.",
-    size="Optional. Leave it blank and it adds the same share as last time.",
-    unit="What the size is in, if you gave one.",
-    portion="Optional. Share of a full position this adds. Defaults to last time's.",
+    size="Optional. Percent of the book. Blank adds the same as last time.",
+    portion="Optional. How much of the position this piece is. Blank repeats last time.",
 )
-@app_commands.choices(unit=_UNIT_CHOICES)
 @app_commands.autocomplete(ticker=_held_autocomplete)
 async def slash_add(interaction: discord.Interaction, ticker: str, note: str,
-                    size: float | None = None, unit: str = "quantity",
+                    size: float | None = None,
                     portion: float | None = None):
     """
     The short way in for a position that already has a plan.
@@ -2194,7 +2194,7 @@ async def slash_add(interaction: discord.Interaction, ticker: str, note: str,
             "full position deliberately.", ephemeral=True)
         return
 
-    resolved, problem = await _resolve_size(ticker, size, unit, plan)
+    resolved, problem = await _resolve_size(ticker, size, "percent", plan)
     if problem:
         await interaction.followup.send(
             problem + "\n\nOr leave the size out and it adds the same share "
@@ -2224,18 +2224,17 @@ async def slash_add(interaction: discord.Interaction, ticker: str, note: str,
 @app_commands.describe(
     ticker="Which one. Selling more than is held opens a short.",
     note="Why you are doing it. A / will do if you have nothing to add.",
-    size="Just the number. The unit below says what it means.",
-    unit="Read this one first. Percent of the book is the easy one.",
+    size="How big, as a percent of the book. 2 means two percent of the book.",
     limit="Optional. Least you will accept, IN POINTS. Blank means at market.",
     target="Optional. Take profit, IN POINTS: 350 means $3.50. For a short.",
     stop="Optional. Where you are wrong, IN POINTS. For a short.",
     horizon="Optional. How long you mean to hold it.",
-    portion="Optional. Share of a full position: 100 = all of it, 50 = half.",
+    portion="Optional. Only if selling in stages: 50 means half now, half later.",
 )
-@app_commands.choices(horizon=_HORIZON_CHOICES, unit=_UNIT_CHOICES)
+@app_commands.choices(horizon=_HORIZON_CHOICES)
 @app_commands.autocomplete(ticker=_held_autocomplete)
 async def slash_sell(interaction: discord.Interaction, ticker: str, note: str,
-                     size: float, unit: str,
+                     size: float,
                      limit: float | None = None, target: float | None = None,
                      stop: float | None = None, horizon: str = "",
                      portion: float | None = None):
@@ -2261,7 +2260,7 @@ async def slash_sell(interaction: discord.Interaction, ticker: str, note: str,
         # See the note in /buy: the share is this trade's, not the position's.
 
     size, problem = await _resolve_size(
-        ticker, size, unit,
+        ticker, size, "percent",
         plan if (plan and plan.get("side") == "SELL") else None)
     if problem:
         await interaction.followup.send(problem, ephemeral=True)
@@ -2630,8 +2629,8 @@ async def slash_requests(interaction: discord.Interaction,
 
 @client.tree.command(name="fill", description="Report what you actually got")
 @app_commands.describe(
-    entry="Which request — start typing to pick one",
-    price="The price you actually filled at, per share",
+    entry="Pick from the list. It is the small #number, not the size.",
+    price="What you got, IN POINTS as the ticket shows: 2735 means 27.35.",
     cost="Optional — what the broker actually charged. Left out, it is estimated.",
     note="Optional — anything worth recording about the fill",
 )
@@ -2646,7 +2645,24 @@ async def slash_fill(interaction: discord.Interaction, entry: int,
     try:
         req = paper._find(data, entry)
     except paper.TradeError as e:
-        await interaction.followup.send(str(e), ephemeral=True)
+        # She typed the size off the queue post, which is the biggest number
+        # on it. Saying "no entry with id 25000" and stopping there leaves
+        # her to work out what the right number even looks like, so the ones
+        # actually waiting go in the message.
+        waiting = await asyncio.to_thread(paper.pending)
+        if waiting:
+            lines = "\n".join(
+                f"`/fill {w['id']}` — {w['side']} {w['quantity']:,.0f} "
+                f"${w['ticker']}" + (f" at {_usd(w['stake'])}/pt"
+                                     if w.get("stake") else "")
+                for w in waiting[:5])
+            await interaction.followup.send(
+                f"{e}\n\nThe number is the small one beside the ticker, not "
+                f"the size. Waiting right now:\n{lines}", ephemeral=True)
+        else:
+            await interaction.followup.send(
+                f"{e}\n\nThere is nothing on the queue at the moment.",
+                ephemeral=True)
         return
     if req.get("status") != paper.PENDING:
         await interaction.followup.send(
@@ -2663,6 +2679,17 @@ async def slash_fill(interaction: discord.Interaction, entry: int,
     # position booked at a hundred times what it cost.
     native   = req.get("currency") or config.BOOK_CURRENCY
     typed    = float(price)
+
+    # The price goes in points like every other, and she reads it off a
+    # ticket that shows 2735 for 27.35. Typed as 27.35 it books at under
+    # thirty pence, which the drift guard catches but cannot explain.
+    quote = await asyncio.to_thread(feed.quote_or_none, req["ticker"])
+    if quote is not None:
+        units = _check_price_units(money.points(quote.price, quote.currency),
+                                   price=typed)
+        if units:
+            await interaction.followup.send(units, ephemeral=True)
+            return
     try:
         price = money.quote_to_book(typed, native)
     except money.RateError as e:

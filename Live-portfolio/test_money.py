@@ -475,8 +475,8 @@ def test_every_typed_price_crosses_once() -> None:
         T = _spread_bet_book(tmp)
         try:
             i = T.run("buy", T.StubInteraction(1, "Ava"), ticker="BP.L",
-                      size=100, note="x", limit=615.0, target=650.0,
-                      stop=600.0, unit="quantity", horizon="swing")
+                      size=1.0, note="x", limit=615.0, target=650.0,
+                      stop=600.0, horizon="swing")
             T.press(i, next(c.label for c in i.views[-1].children
                             if c.label != "Cancel"))
             e = paper.pending()[0]
@@ -599,7 +599,7 @@ def test_sizing_by_percent_of_the_book() -> None:
         feed.marks = lambda ts: {t.upper(): 2.91 for t in ts}
         try:
             i = T.run("sell", T.StubInteraction(1, "Ava"), ticker="FISN",
-                      note="overvalued", size=5.0, unit="percent",
+                      note="overvalued", size=5.0,
                       stop=350.0, horizon="swing", portion=100.0)
             said = i.text()
 
@@ -632,15 +632,15 @@ def test_the_stake_is_always_on_the_confirmation() -> None:
         feed.quote_or_none = lambda t: feed.Quote(t, 14.30, "stub", 0.0, "USD")
         feed.marks = lambda ts: {t.upper(): 14.30 for t in ts}
         try:
-            for unit, size in (("percent", 1.0), ("stake", 5.0),
-                               ("pounds", 1430.0), ("quantity", 100.0)):
+            for size in (0.5, 1.0, 5.0, 20.0):
                 i = T.run("buy", T.StubInteraction(1, "Ava"), ticker="SOFI",
-                          note="x", size=size, unit=unit)
+                          note="x", size=size)
                 if "per point" not in i.text():
-                    check("every way of sizing still reports the stake", False,
-                          f"{unit} did not")
-                    return
-            check("every way of sizing still reports the stake", True)
+                    check("the stake is reported at any size", False,
+                          f"{size}% did not")
+                    break
+            else:
+                check("the stake is reported at any size", True)
         finally:
             config.SPREAD_BET = False
             T._standard_book_size()
@@ -655,7 +655,7 @@ def test_percent_of_the_book_has_an_upper_end() -> None:
         feed.quote_or_none = lambda t: feed.Quote(t, 14.30, "stub", 0.0, "USD")
         feed.marks = lambda ts: {t.upper(): 14.30 for t in ts}
         i = T.run("buy", T.StubInteraction(1, "Ava"), ticker="SOFI", note="x",
-                  size=150.0, unit="percent")
+                  size=150.0)
         check("more of the book than there is, is refused",
               "more than the book" in i.text(), i.text()[:200])
         check("and nothing is queued", paper.pending() == [])
@@ -679,7 +679,7 @@ def test_a_refusal_answers_in_the_numbers_that_were_typed() -> None:
         feed.marks = lambda ts: {t.upper(): 2.90 for t in ts}
         try:
             i = T.run("buy", T.StubInteraction(1, "A"), ticker="FISN", note="x",
-                      size=5.0, unit="percent", target=250.0, stop=200.0,
+                      size=5.0, target=250.0, stop=200.0,
                       horizon="swing", portion=100.0)
             said = i.text()
             check("a target is quoted back in points",
@@ -690,7 +690,7 @@ def test_a_refusal_answers_in_the_numbers_that_were_typed() -> None:
                   "2.50" not in said and "2.90" not in said, said[:200])
 
             i = T.run("buy", T.StubInteraction(1, "A"), ticker="FISN", note="x",
-                      size=5.0, unit="percent", target=400.0, stop=320.0,
+                      size=5.0, target=400.0, stop=320.0,
                       horizon="swing", portion=100.0)
             check("a stop is quoted back in points too",
                   "320 pts" in i.text(), i.text()[:200])
@@ -715,7 +715,7 @@ def test_the_confirmation_says_what_each_number_is() -> None:
         feed.marks = lambda ts: {t.upper(): 2.90 for t in ts}
         try:
             i = T.run("buy", T.StubInteraction(1, "A"), ticker="FISN", note="x",
-                      size=5.0, unit="percent", target=400.0, stop=200.0,
+                      size=5.0, target=400.0, stop=200.0,
                       horizon="swing", portion=100.0)
             names = [f.name for f in i.embeds[-1].fields]
             for wanted in ("Price you get", "It is trading at", "You are risking",
@@ -754,7 +754,7 @@ def test_a_price_typed_in_pounds_is_caught_and_named() -> None:
         fixed_rate(0.7502)
         feed.quote_or_none = lambda t: feed.Quote("FISN", 2.90, "stub", 0.0, "USD")
         feed.marks = lambda ts: {t.upper(): 2.90 for t in ts}
-        base = dict(ticker="FISN", note="x", size=5.0, unit="percent",
+        base = dict(ticker="FISN", note="x", size=5.0,
                     target=250.0, stop=320.0, horizon="swing", portion=100.0)
         try:
             i = T.run("sell", T.StubInteraction(1, "A"), **{**base, "limit": 2.90})
@@ -805,7 +805,7 @@ def test_the_same_catch_on_a_london_name() -> None:
         feed.marks = lambda ts: {t.upper(): 6.141 for t in ts}
         try:
             i = T.run("buy", T.StubInteraction(1, "A"), ticker="BP.L", note="x",
-                      size=5.0, unit="percent", target=700.0, stop=580.0,
+                      size=5.0, target=700.0, stop=580.0,
                       horizon="swing", portion=100.0, limit=6.15)
             check("pounds for pence is caught the same way",
                   "**615**" in i.text(), i.text()[:260])
