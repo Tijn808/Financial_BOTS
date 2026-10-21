@@ -52,13 +52,14 @@ def _ticket(price: float | None, currency: str = "") -> str:
     """
     if price is None:
         return "—"
-    if not config.SPREAD_BET:
-        return f"{price:,.2f}"
-    # Everything reaching here is already in book money, and a book price is
-    # a hundredth of a point whatever the instrument is quoted in. Reading
-    # the instrument's own currency instead left a £2.50 target printed as
-    # "2 pts", which is worse than the pounds it replaced.
-    return f"{money.points(price, config.BOOK_CURRENCY):,.0f} pts"
+    # Back into the form the quote is written in, which is what the person
+    # typed. On a US listing the book price is already that number; on a
+    # London one the book keeps pounds and the quote is in pence.
+    major, per = money.normalise(currency or config.BOOK_CURRENCY)
+    shown = price * per if per != 1.0 else price
+    if per != 1.0:
+        return f"{shown:,.2f}p"
+    return f"{money.symbol(major)}{shown:,.2f}"
 
 
 def _money(value: float) -> str:

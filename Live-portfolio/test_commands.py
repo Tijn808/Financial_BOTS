@@ -830,18 +830,18 @@ def test_size_is_a_percent_of_the_book(tmp: Path) -> None:
     # The harness converts a unit count into the percent it costs, so a test
     # can still say "ten shares" and mean it.
     i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x",
-            size=10, target=999_999.0, stop=0.01, horizon="swing")
+            size=10, target=4000.0, stop=20.0, horizon="swing")
     check("the size is read as a percent of the book",
           "BUY 10 $AAPL" in i.text(), i.text()[:120])
     check("and reported back as one",
           "of the book" in i.text(), i.text()[:300])
 
     i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x",
-            size=-1.0, _raw=True, target=999_999.0, stop=0.01, horizon="swing")
+            size=-1.0, _raw=True, target=4000.0, stop=20.0, horizon="swing")
     check("a negative percent is refused", "above zero" in i.text(), i.text()[:120])
 
     i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", note="x",
-            size=150.0, _raw=True, target=999_999.0, stop=0.01, horizon="swing")
+            size=150.0, _raw=True, target=4000.0, stop=20.0, horizon="swing")
     check("and more of the book than there is",
           "more than the book" in i.text(), i.text()[:120])
 
@@ -932,7 +932,7 @@ def test_a_size_that_cannot_be_worked_out(tmp: Path) -> None:
     """A percent of the book needs a price to become a size."""
     print("\nsaying how big")
     install(tmp)
-    plan = dict(target=999_999.0, stop=0.01, horizon="swing", note="x")
+    plan = dict(target=4000.0, stop=20.0, horizon="swing", note="x")
 
     i = run("buy", StubInteraction(1, "Ava"), ticker="NOSUCH", size=5.0, **plan)
     check("an unpriceable ticker says so plainly",
@@ -988,7 +988,7 @@ def test_horizon_is_part_of_the_plan(tmp: Path) -> None:
     install(tmp)
 
     i = run("buy", StubInteraction(1, "Ava"), ticker="AAPL", size=10,
-            stop=320.0, horizon="day", note="test", target=999999.0)
+            stop=320.0, horizon="day", note="test", target=4000.0)
     check("the horizon is shown back before confirming",
           "Day trade" in i.text(), i.text()[:200])
     press(i, "Request it")
@@ -1631,8 +1631,8 @@ def test_admin_and_channel(tmp: Path) -> None:
 
     i = StubInteraction(1, "Alice", channel_id=123)
     asyncio.run(command("buy").callback(i, ticker="AAPL", size=1.0,
-                                          note="test", target=999_999.0,
-                                          stop=0.01, horizon="swing",
+                                          note="test", target=4000.0,
+                                          stop=20.0, horizon="swing",
                                           portion=None))
     check("/buy in the wrong channel is refused", "own trading channel" in i.text())
     i = StubInteraction(1, "Alice", channel_id=123)

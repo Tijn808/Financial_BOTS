@@ -199,18 +199,19 @@ def _cap_note(part: float, whole: float, cap_pct: float) -> str:
 
 def _ticket(price: float | None, entry: dict | None = None) -> str:
     """
-    A book price written the way the broker's ticket shows it.
+    A book price written the way the quote shows it, for the messages that
+    ask somebody to go and read or type one.
 
-    The inverse of _typed, for the handful of messages that ask somebody to
-    go and read or enter a price. Elsewhere the book's own units are the
-    right ones, since they are what the cash and the returns are in.
+    On a US listing the two are the same number, because a book price is the
+    dollar figure. On a London one the book keeps pounds and the quote is in
+    pence, so it goes back the other way.
     """
     if price is None:
         return "—"
-    if not config.SPREAD_BET:
-        return f"{price:,.2f}"
-    native = (entry or {}).get("currency") or money.minor_of(config.BOOK_CURRENCY)
-    return _native(money.points(price, config.BOOK_CURRENCY), native)
+    native = (entry or {}).get("currency") or config.BOOK_CURRENCY
+    major, per = money.normalise(native)
+    shown = price * per if per != 1.0 else price
+    return _native(shown, native)
 
 
 def _typed(price: float | None, currency: str) -> float | None:
@@ -230,19 +231,17 @@ def _typed(price: float | None, currency: str) -> float | None:
 
 def _native(price: float | None, currency: str) -> str:
     """
-    A price as the ticket actually shows it.
+    A price exactly as the quote gives it, which is what people see and type.
 
-    Spread bets are quoted in points on every market, so they are labelled
-    that way rather than borrowed from one currency's minor unit: calling a
-    US quote "1,430p" would be worse than saying nothing.
+    Dollars for a US listing, pence for a London one. The points convention
+    is the broker's sizing unit and belongs to the stake; pushing it onto
+    prices as well turned every price box into a trap nobody could see.
     """
     if price is None:
         return "—"
     major, per = money.normalise(currency)
     if per == 1.0:
         return f"{money.symbol(major)}{price:,.2f}"
-    if config.SPREAD_BET:
-        return f"{price:,.0f} pts"
     return f"{price:,.2f}p"
 
 
@@ -742,35 +741,35 @@ class ConfirmAction(ExpiringView):
         self.stop()
 
 
-def _check_price_units(market_points: float | None,
+def _check_price_units(quoted: float | None, currency: str = "",
                        **typed: float | None) -> str:
     """
-    Catch a price typed in pounds when the box wanted points.
+    Catch a price that is a hundred times out, either way.
 
-    This is the mistake everyone makes once and some people make until they
-    give up. FISN trades at 290 points and somebody types 2.90, which the
-    book reads as under three cents. Nothing downstream can describe that
-    usefully: the size check reported the stock itself as "around 3 pts,
-    below the £0.10 floor", which mentions neither the limit nor the mistake.
+    Prices are typed exactly as the quote shows them, so IREN at 26.62 is
+    typed 26.62 and BP at 617.10 is typed 617.10. The mistake left is a
+    factor of a hundred: somebody who has been told about points types 2735
+    for a stock at 27.35, or somebody thinking in pounds types 6.17 for a
+    London name quoted in pence.
 
     A real price is never a twentieth or twenty times the market, so anything
-    out that far is this error rather than an opinion.
+    out that far is this rather than an opinion about where it is going.
     """
-    # Only when prices are typed in points at all. Without spread betting
-    # they are typed in the instrument's own units and there is no trap.
-    if not config.SPREAD_BET or not market_points or market_points <= 0:
+    if not quoted or quoted <= 0:
         return ""
     for name, value in typed.items():
         if not value or value <= 0:
             continue
-        if value * 20 < market_points or value > market_points * 20:
-            likely = value * 100 if value * 20 < market_points else value / 100
-            return (f"That `{name}` looks like pounds rather than points.\n\n"
-                    f"It is trading at **{market_points:,.0f}** points. You "
-                    f"typed **{value:,.2f}**, which the book reads as "
-                    f"{value:,.2f} points.\n\nYou probably meant "
-                    f"**{likely:,.0f}**. Prices go in whole points, the way "
-                    "the ticket shows them: 280 is $2.80.")
+        too_small = value * 20 < quoted
+        too_big   = value > quoted * 20
+        if not (too_small or too_big):
+            continue
+        likely = value * 100 if too_small else value / 100
+        return (f"That `{name}` is a long way from the price.\n\n"
+                f"It is trading at **{_native(quoted, currency)}**, "
+                f"and you typed **{value:,.2f}**.\n\nYou probably meant "
+                f"**{likely:,.2f}**. Type the price exactly as you see it on "
+                "the screen, the same way the quote above is written.")
     return ""
 
 
@@ -894,13 +893,6 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
     live   = await asyncio.to_thread(feed.quote_or_none, ticker)
     native = live.currency if live else config.BOOK_CURRENCY
     raw    = live.price if live else None
-    if config.SPREAD_BET and raw is not None:
-        # IG's ticket is in points whichever market it is, so SoFi reads as
-        # 1430 rather than 14.30. The price and the currency have to move
-        # together here: restating one without the other is how a stake comes
-        # out a hundred times too big.
-        raw    = money.points(raw, native)
-        native = money.minor_of(native)
     native_differs = bool(live and money.normalise(native)[0] != config.BOOK_CURRENCY
                           or (live and money.normalise(native)[1] != 1.0))
 
@@ -1023,7 +1015,10 @@ async def _assess(user_id: int, ticker: str, side: str, quantity: float,
         if money.normalise(native)[0] != config.BOOK_CURRENCY:
             try:
                 rate = money.rate(money.normalise(native)[0], config.BOOK_CURRENCY)
-                real = value / (raw / 100.0 * rate) if raw and rate else None
+                # raw is the quote as written: dollars on a US listing,
+                # pence on a London one. Into book money, then into shares.
+                real = (value / (money.to_book(raw, native) or 1)
+                        if raw and rate else None)
             except money.RateError:
                 real = None
         if real and abs(real - decision.quantity) > decision.quantity * 0.02:
@@ -2085,11 +2080,11 @@ async def _size_autocomplete(interaction: discord.Interaction, current: str):
     ticker="Which one. AAPL for New York, BP.L for London.",
     note="Why you are doing it. A / will do if you have nothing to add.",
     size="How big, as a percent of the book. 2 means two percent of the book.",
-    target="Take profit, IN POINTS as the ticket shows: 350 means $3.50.",
-    stop="Where you are wrong, IN POINTS: 280 means $2.80. The losing side.",
+    target="Where you take profit. Type the price as you see it: 3.50",
+    stop="Where you are wrong. The losing side: below for a buy, above for a sell.",
     horizon="How long you mean to hold. /review tells you whether you did.",
     portion="Optional. Only if buying in stages: 50 means half now, half later.",
-    limit="Optional. Most you will pay, IN POINTS. Blank means at market.",
+    limit="Optional. Most you will pay. Blank means take whatever the market is.",
 )
 @app_commands.choices(horizon=_HORIZON_CHOICES)
 async def slash_buy(interaction: discord.Interaction, ticker: str, note: str,
@@ -2105,8 +2100,9 @@ async def slash_buy(interaction: discord.Interaction, ticker: str, note: str,
         return
     await interaction.response.defer()
     quote   = await asyncio.to_thread(feed.quote_or_none, ticker)
-    pts     = money.points(quote.price, quote.currency) if quote else None
-    problem = (_check_price_units(pts, limit=limit, target=target, stop=stop)
+    problem = (_check_price_units(quote.price if quote else None,
+                                  quote.currency if quote else "",
+                                  limit=limit, target=target, stop=stop)
                or _check_portion(portion))
     if problem:
         await interaction.followup.send(problem, ephemeral=True)
@@ -2225,9 +2221,9 @@ async def slash_add(interaction: discord.Interaction, ticker: str, note: str,
     ticker="Which one. Selling more than is held opens a short.",
     note="Why you are doing it. A / will do if you have nothing to add.",
     size="How big, as a percent of the book. 2 means two percent of the book.",
-    limit="Optional. Least you will accept, IN POINTS. Blank means at market.",
-    target="Optional. Take profit, IN POINTS: 350 means $3.50. For a short.",
-    stop="Optional. Where you are wrong, IN POINTS. For a short.",
+    limit="Optional. Least you will accept. Blank means take whatever the market is.",
+    target="Optional. Where you take profit, if this opens a short.",
+    stop="Optional. Where you are wrong, if this opens a short.",
     horizon="Optional. How long you mean to hold it.",
     portion="Optional. Only if selling in stages: 50 means half now, half later.",
 )
@@ -2242,8 +2238,9 @@ async def slash_sell(interaction: discord.Interaction, ticker: str, note: str,
         return
     await interaction.response.defer()
     quote   = await asyncio.to_thread(feed.quote_or_none, ticker)
-    pts     = money.points(quote.price, quote.currency) if quote else None
-    problem = (_check_price_units(pts, limit=limit, target=target, stop=stop)
+    problem = (_check_price_units(quote.price if quote else None,
+                                  quote.currency if quote else "",
+                                  limit=limit, target=target, stop=stop)
                or _check_portion(portion))
     if problem:
         await interaction.followup.send(problem, ephemeral=True)
@@ -2360,8 +2357,7 @@ async def slash_stop(interaction: discord.Interaction, ticker: str,
     # The mark the stop will be watched against is in book money, and so is
     # everything stored here. The trigger she types is in ticket points, like
     # every other price a person enters, so it crosses once, here.
-    native  = money.minor_of(quote.currency) if (quote and config.SPREAD_BET) \
-        else (quote.currency if quote else config.BOOK_CURRENCY)
+    native  = quote.currency if quote else config.BOOK_CURRENCY
     price   = quote.in_book if quote else None
     said    = trigger
     trigger = _typed(trigger, native)
@@ -2630,7 +2626,7 @@ async def slash_requests(interaction: discord.Interaction,
 @client.tree.command(name="fill", description="Report what you actually got")
 @app_commands.describe(
     entry="Pick from the list. It is the small #number, not the size.",
-    price="What you got, IN POINTS as the ticket shows: 2735 means 27.35.",
+    price="The price you actually got, exactly as IG shows it. 27.35",
     cost="Optional — what the broker actually charged. Left out, it is estimated.",
     note="Optional — anything worth recording about the fill",
 )
@@ -2685,8 +2681,7 @@ async def slash_fill(interaction: discord.Interaction, entry: int,
     # thirty pence, which the drift guard catches but cannot explain.
     quote = await asyncio.to_thread(feed.quote_or_none, req["ticker"])
     if quote is not None:
-        units = _check_price_units(money.points(quote.price, quote.currency),
-                                   price=typed)
+        units = _check_price_units(quote.price, quote.currency, price=typed)
         if units:
             await interaction.followup.send(units, ephemeral=True)
             return
@@ -3098,10 +3093,7 @@ async def slash_mark(interaction: discord.Interaction, ticker: str, price: float
     ticker = ticker.upper().strip().lstrip("$")
     # Typed off the same ticket as everything else, so converted the same way.
     quote  = await asyncio.to_thread(feed.quote_or_none, ticker)
-    native = (money.minor_of(quote.currency) if (quote and config.SPREAD_BET)
-              else (quote.currency if quote else
-                    money.minor_of(config.BOOK_CURRENCY) if config.SPREAD_BET
-                    else config.BOOK_CURRENCY))
+    native = quote.currency if quote else config.BOOK_CURRENCY
     booked = _typed(price, native) if price else 0.0
     await asyncio.to_thread(paper.set_mark, ticker, booked,
                             interaction.user.display_name)

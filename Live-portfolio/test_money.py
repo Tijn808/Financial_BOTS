@@ -216,14 +216,10 @@ def test_the_display_shows_both() -> None:
     config.SPREAD_BET = False
     check("book money reads in pounds", bot._usd(1234.5) == "£1,234.50",
           bot._usd(1234.5))
-    check("a London price reads in pence when not spread betting",
+    check("a London price reads in pence, as the quote writes it",
           bot._native(3938.0, "GBp") == "3,938.00p", bot._native(3938.0, "GBp"))
-    config.SPREAD_BET = True
-    try:
-        check("and in points when it is, since a US quote is not pence",
-              bot._native(3938.0, "GBp") == "3,938 pts", bot._native(3938.0, "GBp"))
-    finally:
-        config.SPREAD_BET = False
+    check("and a US one in dollars, the same way",
+          bot._native(14.30, "USD") == "$14.30", bot._native(14.30, "USD"))
     check("a US price reads in dollars",
           bot._native(343.46, "USD") == "$343.46", bot._native(343.46, "USD"))
 
@@ -488,8 +484,8 @@ def test_every_typed_price_crosses_once() -> None:
                   e["stop"] < 6.141 < e["target"])
 
             said = i.text()
-            check("while the dialog reads back what was actually typed",
-                  "600 pts" in said and "650 pts" in said, said[:300])
+            check("and the dialog reads back what was actually typed",
+                  "600.00p" in said and "650.00p" in said, said[:300])
         finally:
             config.SPREAD_BET = False
 
@@ -510,8 +506,8 @@ def test_a_typed_stop_can_actually_fire() -> None:
             # anybody should have to confirm twice.
             i = T.run("stop", T.StubInteraction(1, "Ava"), ticker="BP.L",
                       trigger=600.0)
-            check("the level is read back in the units it was typed in",
-                  "600 pts" in i.text(), i.text()[:200])
+            check("the level is read back the way the quote writes it",
+                  "600.00p" in i.text(), i.text()[:200])
             resting = [e for e in paper.pending()
                        if e.get("order_type") in paper.PROTECTIVE]
             check("the stop is queued in book money",
@@ -537,16 +533,16 @@ def test_messages_that_ask_for_a_price_speak_in_points() -> None:
     import bot, paper
     config.SPREAD_BET = True
     try:
-        order = {"order_type": paper.STOP, "trigger": 13.00, "currency": "USc"}
-        check("a stop level reads as points",
-              bot._order_words(order) == "stop at 1,300 pts",
+        order = {"order_type": paper.STOP, "trigger": 13.00, "currency": "USD"}
+        check("a US level reads in dollars, as the quote does",
+              bot._order_words(order) == "stop at $13.00",
               bot._order_words(order))
-        check("and so does a bare ticket price",
-              bot._ticket(12.50, order) == "1,250 pts", bot._ticket(12.50, order))
+        check("and so does a bare price",
+              bot._ticket(12.50, order) == "$12.50", bot._ticket(12.50, order))
 
         london = {"order_type": paper.STOP, "trigger": 6.00, "currency": "GBp"}
-        check("a London level reads as points too",
-              bot._order_words(london) == "stop at 600 pts",
+        check("a London level reads in pence, as the quote does",
+              bot._order_words(london) == "stop at 600.00p",
               bot._order_words(london))
 
         check("a trailing stop says the trail, not a level",
@@ -555,8 +551,8 @@ def test_messages_that_ask_for_a_price_speak_in_points() -> None:
     finally:
         config.SPREAD_BET = False
 
-    check("and outside spread betting it is left plain",
-          bot._ticket(13.0) == "13.00", bot._ticket(13.0))
+    check("with no instrument named it falls back to book money",
+          bot._ticket(13.0) == "£13.00", bot._ticket(13.0))
 
 
 def test_a_price_survives_the_round_trip() -> None:
@@ -565,10 +561,11 @@ def test_a_price_survives_the_round_trip() -> None:
     config.SPREAD_BET = True
     try:
         bad = []
-        for typed, ccy in ((1430.0, "USc"), (614.1, "GBp"), (600.0, "USc")):
+        for typed, ccy in ((14.30, "USD"), (614.1, "GBp"), (6.00, "USD")):
             book = bot._typed(typed, ccy)
             back = bot._ticket(book, {"currency": ccy})
-            want = f"{typed:,.0f} pts"
+            want = (f"{typed:,.2f}p" if ccy == "GBp"
+                    else f"${typed:,.2f}")
             if back != want:
                 bad.append(f"{typed} {ccy} -> {book} -> {back!r}, wanted {want!r}")
         check("typed in, same number out", not bad, "; ".join(bad))
@@ -600,7 +597,7 @@ def test_sizing_by_percent_of_the_book() -> None:
         try:
             i = T.run("sell", T.StubInteraction(1, "Ava"), ticker="FISN",
                       note="overvalued", size=5.0,
-                      stop=350.0, horizon="swing", portion=100.0)
+                      stop=3.50, horizon="swing", portion=100.0)
             said = i.text()
 
             # £10,002,650.64 x 5% = £500,132.53, at 291 points a unit.
@@ -663,10 +660,9 @@ def test_percent_of_the_book_has_an_upper_end() -> None:
 
 def test_a_refusal_answers_in_the_numbers_that_were_typed() -> None:
     """
-    Every price a person enters is in ticket points. A refusal that answers
-    in pounds restates their own number in different units and reads as a
-    second mistake on top of the first: "a stop at 2.80" when they typed 280
-    is how somebody concludes the bot is broken.
+    A refusal that restates somebody's own number in different units reads
+    as a second mistake on top of the first, and is how they conclude the
+    bot is broken. Prices go in and come back the way the quote writes them.
     """
     import test_commands as T
     import feed
@@ -679,21 +675,21 @@ def test_a_refusal_answers_in_the_numbers_that_were_typed() -> None:
         feed.marks = lambda ts: {t.upper(): 2.90 for t in ts}
         try:
             i = T.run("buy", T.StubInteraction(1, "A"), ticker="FISN", note="x",
-                      size=5.0, target=250.0, stop=200.0,
+                      size=5.0, target=2.50, stop=2.00,
                       horizon="swing", portion=100.0)
             said = i.text()
             check("a target is quoted back in points",
-                  "250 pts" in said, said[:200])
+                  "$2.50" in said, said[:200])
             check("and so is the price it is being judged against",
-                  "290 pts" in said, said[:200])
-            check("with no pounds-and-pence version to confuse it",
-                  "2.50" not in said and "2.90" not in said, said[:200])
+                  "$2.90" in said, said[:200])
+            check("in the same form the quote is written in",
+                  "pts" not in said, said[:200])
 
             i = T.run("buy", T.StubInteraction(1, "A"), ticker="FISN", note="x",
-                      size=5.0, target=400.0, stop=320.0,
+                      size=5.0, target=4.00, stop=3.20,
                       horizon="swing", portion=100.0)
-            check("a stop is quoted back in points too",
-                  "320 pts" in i.text(), i.text()[:200])
+            check("a stop is quoted back the same way",
+                  "$3.20" in i.text(), i.text()[:200])
         finally:
             config.SPREAD_BET = False
             T._standard_book_size()
@@ -715,7 +711,7 @@ def test_the_confirmation_says_what_each_number_is() -> None:
         feed.marks = lambda ts: {t.upper(): 2.90 for t in ts}
         try:
             i = T.run("buy", T.StubInteraction(1, "A"), ticker="FISN", note="x",
-                      size=5.0, target=400.0, stop=200.0,
+                      size=5.0, target=4.00, stop=2.00,
                       horizon="swing", portion=100.0)
             names = [f.name for f in i.embeds[-1].fields]
             for wanted in ("Price you get", "It is trading at", "You are risking",
@@ -755,22 +751,22 @@ def test_a_price_typed_in_pounds_is_caught_and_named() -> None:
         feed.quote_or_none = lambda t: feed.Quote("FISN", 2.90, "stub", 0.0, "USD")
         feed.marks = lambda ts: {t.upper(): 2.90 for t in ts}
         base = dict(ticker="FISN", note="x", size=5.0,
-                    target=250.0, stop=320.0, horizon="swing", portion=100.0)
+                    target=2.50, stop=3.20, horizon="swing", portion=100.0)
         try:
-            i = T.run("sell", T.StubInteraction(1, "A"), **{**base, "limit": 2.90})
+            i = T.run("sell", T.StubInteraction(1, "A"), **{**base, "limit": 0.029})
             said = i.text()
             check("it names the box that is wrong", "`limit`" in said, said[:200])
             check("it says what the thing is actually trading at",
-                  "**290** points" in said, said[:200])
-            check("it says what they typed", "**2.90**" in said, said[:200])
+                  "$2.90" in said, said[:200])
+            check("it says what they typed", "0.03" in said, said[:200])
             check("and what they almost certainly meant",
-                  "**290**. Prices go in whole points" in said, said[:300])
+                  "**2.90**. Type the price" in said, said[:300])
             check("nothing is queued from it", paper.pending() == [])
 
             # Every price box, not just the limit.
             for field in ("stop", "target"):
                 i = T.run("sell", T.StubInteraction(1, "A"),
-                          **{**base, field: 3.20})
+                          **{**base, field: 0.032})
                 if f"`{field}`" not in i.text():
                     check("every price box is checked, not just the limit",
                           False, f"{field}: {i.text()[:120]}")
@@ -780,11 +776,11 @@ def test_a_price_typed_in_pounds_is_caught_and_named() -> None:
 
             # And a price that is merely far away is still allowed.
             i = T.run("sell", T.StubInteraction(1, "A"),
-                      **{**base, "target": 100.0})
+                      **{**base, "target": 2.00})
             check("a wide but sane target is left alone",
                   "pounds rather than points" not in i.text(), i.text()[:160])
 
-            i = T.run("sell", T.StubInteraction(1, "A"), **{**base, "limit": 290.0})
+            i = T.run("sell", T.StubInteraction(1, "A"), **{**base, "limit": 2.90})
             check("and the right units go straight through",
                   bool(i.views), i.text()[:160])
         finally:
@@ -806,9 +802,9 @@ def test_the_same_catch_on_a_london_name() -> None:
         try:
             i = T.run("buy", T.StubInteraction(1, "A"), ticker="BP.L", note="x",
                       size=5.0, target=700.0, stop=580.0,
-                      horizon="swing", portion=100.0, limit=6.15)
+                      horizon="swing", portion=100.0, limit=6.17)
             check("pounds for pence is caught the same way",
-                  "**615**" in i.text(), i.text()[:260])
+                  "617.00" in i.text(), i.text()[:260])
         finally:
             config.SPREAD_BET = False
             T._standard_book_size()
