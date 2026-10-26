@@ -586,7 +586,8 @@ class ExpiringView(discord.ui.View):
             return
         try:
             await self.message.edit(
-                content="Expired — nothing was done. Run the command again.",
+                content="That timed out, so nothing was done. No harm, just "
+                        "run the command again.",
                 embed=None, view=self,
             )
         except Exception:
@@ -2779,7 +2780,8 @@ async def slash_fill(interaction: discord.Interaction, entry: int,
 
     await _send_view(interaction, embed=preview,
                      view=ConfirmAction(user_id=interaction.user.id,
-                                        on_confirm=commit, label="Yes, book it"))
+                                        on_confirm=commit,
+                                        label="Yes, that was the price"))
 
 
 def _fill_embed(filled: dict, account: "paper.Book", marks: dict,

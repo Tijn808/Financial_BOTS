@@ -268,7 +268,12 @@ TRADER_ROLE = ""
 REQUEST_EXPIRY_HOURS = 24
 
 # Seconds a confirmation dialog stays clickable before it expires unused.
-CONFIRM_TIMEOUT = 30
+#
+# Thirty was far too short. Somebody reading the dialog properly for the first
+# time, deciding whether "book it" meant what they thought, and checking a
+# price against another app, ran out of time and got told the thing had
+# expired. That reads as a telling-off for being careful.
+CONFIRM_TIMEOUT = 180
 
 # ── Surviving downtime ────────────────────────────────────────────────────────
 # The bot runs on a desk, not in a datacentre, so it will be off sometimes.

@@ -309,7 +309,7 @@ def fill(entry_id: int, price: float, name="Filler") -> Combined:
     """Run /fill and click through its confirmation."""
     outer = run("fill", StubInteraction(999, name), entry=entry_id, price=price)
     if outer.views:
-        return Combined(outer, press(outer, "Yes, book it"))
+        return Combined(outer, confirm(outer))
     return Combined(outer)
 
 
@@ -1869,7 +1869,7 @@ def test_confirmations(tmp: Path) -> None:
     check("nothing is booked while it waits", paper.Book().trades == 0)
     check("it is still on the queue", len(paper.pending()) == 1)
 
-    inner = press(outer, "Yes, book it")
+    inner = confirm(outer)
     check("confirming books it", paper.Book().trades == 1)
     check("the result reports the fill", "Filled" in inner.text(), inner.text())
 
@@ -1888,7 +1888,7 @@ def test_confirmations(tmp: Path) -> None:
     check("another member cannot confirm it",
           asyncio.run(view.interaction_check(intruder)) is False)
     check("they are told why", "someone else" in intruder.text(), intruder.text())
-    press(outer, "Yes, book it")
+    confirm(outer)
 
     # /remove previews the book as it will be.
     install(tmp)
@@ -1942,8 +1942,8 @@ def test_confirmations(tmp: Path) -> None:
     # A confirmation cannot be double-clicked into acting twice.
     entry_id = request(1, "Alice", "AAPL", 5)
     outer = run("fill", StubInteraction(999, "Filler"), entry=entry_id, price=345.0)
-    press(outer, "Yes, book it")
-    again = press(outer, "Yes, book it")
+    confirm(outer)
+    again = confirm(outer)
     check("a second click does nothing", paper.Book().trades == 1,
           f"{paper.Book().trades}")
     check("and says so", "Already done" in again.text(), again.text())
@@ -1970,7 +1970,7 @@ def test_requester_is_told(tmp: Path) -> None:
     check("it promises a ping", "pinged" in i.text(), i.text())
 
     outer = run("fill", StubInteraction(999, "Jodie"), entry=entry_id, price=346.0)
-    inner = press(outer, "Yes, book it")
+    inner = confirm(outer)
     mentions = [m["content"] for m in inner.sent if m["content"]]
     check("filling pings the requester",
           any("<@1>" in (c or "") for c in mentions), f"{mentions}")
@@ -2026,13 +2026,13 @@ def test_unexpected_filler_is_flagged(tmp: Path) -> None:
     try:
         entry_id = request(1, "Alice", "AAPL", 10)
         outer = run("fill", StubInteraction(999, "Jodie"), entry=entry_id, price=345.0)
-        inner = press(outer, "Yes, book it")
+        inner = confirm(outer)
         check("the usual filler draws no warning",
               "Not filled by the usual filler" not in inner.text(), inner.text())
 
         entry_id = request(1, "Alice", "MSFT", 1)
         outer = run("fill", StubInteraction(7, "SomeAdmin"), entry=entry_id, price=530.0)
-        inner = press(outer, "Yes, book it")
+        inner = confirm(outer)
         check("anyone else is flagged in the posted result",
               "Not filled by the usual filler" in inner.text(), inner.text())
         check("the warning names the risk",
@@ -2268,7 +2268,7 @@ def test_reconcile_command(tmp: Path) -> None:
     i = run("fill", StubInteraction(999, "Jodie"), entry=entry_id, price=530.0, cost=1.83)
     check("a supplied cost is shown as read, not guessed",
           "from the confirmation" in i.text(), i.text())
-    press(i, "Yes, book it")
+    confirm(i)
     booked = paper.recent(1)[0]
     check("the real cost is what lands", close_to_cash(booked["commission"], 1.83),
           f"{booked}")

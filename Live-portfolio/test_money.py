@@ -252,7 +252,7 @@ def _book_a_fill(ticker: str, native: str, typed: float) -> tuple:
                               currency=native)
         inner = T.StubInteraction(2, "Jodie")
         T.run("fill", inner, entry=entry["id"], price=typed)
-        T.press(inner, "Yes, book it")
+        T.confirm(inner)
 
         book = paper.Book()
         row  = [e for e in paper.load()["entries"] if e["id"] == entry["id"]][0]
@@ -810,6 +810,80 @@ def test_the_same_catch_on_a_london_name() -> None:
             T._standard_book_size()
 
 
+def test_the_fill_that_defeated_the_filler() -> None:
+    """
+    From the channel, 21 October. IREN was trading at 28.09 and she had the
+    fill at 27.35. She tried 2735, then 27.35, then 27,35, and was told off
+    three times. She concluded she might not be the right person to run the
+    account.
+
+    2735 was caught correctly. 27.35 became 0.2735, because prices were being
+    read as points, and was refused as 99% off. 27,35 reached Discord as 2735
+    again. Every single thing she typed was wrong according to the bot, and
+    none of it was her fault.
+    """
+    import test_commands as T
+    import feed, paper
+
+    with tempfile.TemporaryDirectory() as tmp:
+        T.install(Path(tmp))
+        config.SPREAD_BET = True
+        fixed_rate(0.7502)
+        feed.quote_or_none = lambda t: feed.Quote("IREN", 28.09, "stub", 0.0, "USD")
+        feed.marks = lambda ts: {t.upper(): 28.09 for t in ts}
+        try:
+            i = T.run("buy", T.StubInteraction(1, "Tijn"), ticker="IREN",
+                      note="spacex numbers", size=2.0, _raw=True,
+                      target=40.0, stop=22.0, horizon="swing")
+            T.confirm(i)
+            entry = paper.pending()[0]["id"]
+
+            j = T.run("fill", T.StubInteraction(2, "Jodie"), entry=entry,
+                      price=27.35)
+            check("the price she actually had is accepted",
+                  "Fill #" in j.text(), j.text()[:160])
+            T.confirm(j)
+            check("and books at the price she typed",
+                  abs(paper.Book().positions()["IREN"]["avg_cost"] - 27.35) < 0.01,
+                  str(paper.Book().positions()["IREN"]["avg_cost"]))
+
+            check("the button no longer says 'book it'",
+                  not any("book it" in (c.label or "").lower()
+                          for c in j.views[-1].children),
+                  str([c.label for c in j.views[-1].children]))
+        finally:
+            config.SPREAD_BET = False
+            T._standard_book_size()
+
+
+def test_the_points_version_is_still_caught() -> None:
+    """2735 is still wrong, and still says what to type instead."""
+    import test_commands as T
+    import feed, paper
+
+    with tempfile.TemporaryDirectory() as tmp:
+        T.install(Path(tmp))
+        config.SPREAD_BET = True
+        fixed_rate(0.7502)
+        feed.quote_or_none = lambda t: feed.Quote("IREN", 28.09, "stub", 0.0, "USD")
+        feed.marks = lambda ts: {t.upper(): 28.09 for t in ts}
+        try:
+            i = T.run("buy", T.StubInteraction(1, "Tijn"), ticker="IREN",
+                      note="x", size=2.0, _raw=True, target=40.0, stop=22.0,
+                      horizon="swing")
+            T.confirm(i)
+            j = T.run("fill", T.StubInteraction(2, "Jodie"),
+                      entry=paper.pending()[0]["id"], price=2735.0)
+            check("2735 is refused", "long way from the price" in j.text(),
+                  j.text()[:160])
+            check("and it names the number to use instead",
+                  "27.35" in j.text(), j.text()[:220])
+            check("nothing is booked from it", paper.Book().positions() == {})
+        finally:
+            config.SPREAD_BET = False
+            T._standard_book_size()
+
+
 # ── Run ───────────────────────────────────────────────────────────────────────
 
 def main() -> None:
@@ -856,6 +930,8 @@ def main() -> None:
     test_the_confirmation_says_what_each_number_is()
     test_a_price_typed_in_pounds_is_caught_and_named()
     test_the_same_catch_on_a_london_name()
+    test_the_fill_that_defeated_the_filler()
+    test_the_points_version_is_still_caught()
 
     print("\nThrough a real fill")
     test_a_pence_fill_is_not_booked_a_hundred_times_over()
