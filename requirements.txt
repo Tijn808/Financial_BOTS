@@ -4,3 +4,4 @@ beautifulsoup4==4.12.3
 lxml==5.2.2
 discord.py>=2.3.0
 matplotlib>=3.8.0
+ib_async>=2.1.0
