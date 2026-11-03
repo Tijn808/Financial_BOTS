@@ -7,8 +7,7 @@ from ib_async import IB, Contract, Stock
 import config
 from book import money
 
-_PENCE_VENUES = {"LSE", "LSEETF"}
-_sectors: dict[int, tuple[str, str]] = {}
+_details: dict[int, tuple[str, str, int]] = {}   # conId -> (industry, category, priceMagnifier)
 _ib: IB | None = None
 _lock = asyncio.Lock()
 
@@ -17,9 +16,14 @@ class IBKRError(RuntimeError):
     pass
 
 
-def quote_currency(exchange: str, currency: str) -> str:
-    """IBKR labels LSE prices GBP but sends pence: SHEL 3863.50 means £38.63."""
-    return "GBp" if currency == "GBP" and exchange in _PENCE_VENUES else currency
+def price_currency(currency: str, magnifier: int) -> str:
+    """The currency a price is really in. IBKR labels SHEL as GBP but sends pence (3863.50 is £38.63), and says so only
+    through priceMagnifier. The exchange cannot tell you: VUSA on LSEETF quotes in pounds. Unknown cases refuse."""
+    if magnifier == 1:
+        return currency
+    if magnifier == 100 and currency == "GBP":
+        return "GBp"
+    raise IBKRError(f"unexpected priceMagnifier {magnifier} for {currency}")
 
 
 @dataclass(slots=True)
@@ -32,9 +36,10 @@ class Position:
     price: float = 0.0
     industry: str = ""
     category: str = ""
+    magnifier: int = 1
 
     def _in_book(self, px: float) -> float:
-        return self.quantity * money.to_book(px, quote_currency(self.exchange, self.currency))
+        return self.quantity * money.to_book(px, price_currency(self.currency, self.magnifier))
 
     @property
     def value(self) -> float:
@@ -96,7 +101,7 @@ async def positions() -> list[Position]:
         if c.secType == "CASH" or not p.position:
             continue
         pos = Position(c.symbol, c.primaryExchange or c.exchange, c.currency, float(p.position), float(p.avgCost))
-        pos.industry, pos.category = await _sector(ib, Contract(conId=c.conId))
+        pos.industry, pos.category, pos.magnifier = await _contract_details(ib, Contract(conId=c.conId))
         quoted = await _contract(pos.ticker, pos.exchange or "SMART", pos.currency)
         subs.append((pos, quoted, ib.reqMktData(quoted)))
         out.append(pos)
@@ -111,7 +116,8 @@ async def positions() -> list[Position]:
 async def quote(ticker: str, exchange: str = "SMART", currency: str = "USD") -> tuple[float, str]:
     """(price, the currency code that describes it). Hand both to money.to_book."""
     c = await _contract(ticker, exchange, currency)
-    return _price(await _ticks(c)), quote_currency(c.primaryExchange or c.exchange, c.currency)
+    magnifier = (await _contract_details(await connect(), c))[2]
+    return _price(await _ticks(c)), price_currency(c.currency, magnifier)
 
 
 async def shortable(ticker: str, exchange: str = "SMART", currency: str = "USD") -> float:
@@ -122,7 +128,7 @@ async def shortable(ticker: str, exchange: str = "SMART", currency: str = "USD")
 
 async def sector(ticker: str, exchange: str = "SMART", currency: str = "USD") -> tuple[str, str]:
     """(industry, category), e.g. ('Financial', 'Banks')."""
-    return await _sector(await connect(), await _contract(ticker, exchange, currency))
+    return (await _contract_details(await connect(), await _contract(ticker, exchange, currency)))[:2]
 
 
 async def _contract(ticker: str, exchange: str, currency: str) -> Contract:
@@ -140,14 +146,14 @@ async def _ticks(c: Contract, generic: str = "", wait: float = 4):
     return t
 
 
-async def _sector(ib: IB, c: Contract) -> tuple[str, str]:
-    if c.conId not in _sectors:
-        try:
-            d = await ib.reqContractDetailsAsync(c)
-            _sectors[c.conId] = (d[0].industry, d[0].category) if d else ("", "")
-        except Exception:
-            return "", ""
-    return _sectors[c.conId]
+async def _contract_details(ib: IB, c: Contract) -> tuple[str, str, int]:
+    """(industry, category, priceMagnifier), cached. Not guessed on failure: a wrong magnifier is a 100x price error."""
+    if c.conId not in _details:
+        d = await ib.reqContractDetailsAsync(c)
+        if not d:
+            raise IBKRError(f"IBKR has no contract details for conId {c.conId}")
+        _details[c.conId] = (d[0].industry, d[0].category, d[0].priceMagnifier or 1)
+    return _details[c.conId]
 
 
 def _price(t) -> float:
@@ -162,10 +168,11 @@ async def _check() -> None:
     print(f"paper account, net liq {a.net_liquidation:,.2f} {a.currency}")
     for p in await positions():
         print(f"  {p.ticker:6} {p.quantity:>10,.0f} @ {p.price:,.2f}  {p.value:>14,.2f}  {p.industry}")
-    px, ccy = await quote("SHEL", "LSE", "GBP")
-    shel = money.to_book(px, ccy)
-    assert ccy == "GBp" and 5 < shel < 200, f"pence trap: SHEL {px} {ccy} -> {shel:,.2f}"
-    print(f"pence guard ok: SHEL {px} {ccy} -> {shel:,.2f} {config.BOOK_CURRENCY}")
+    for ticker, venue, unit in (("SHEL", "LSE", "GBp"), ("VUSA", "LSEETF", "GBP")):   # same exchange, different units
+        px, ccy = await quote(ticker, venue, "GBP")
+        value = money.to_book(px, ccy)
+        assert ccy == unit and 5 < value < 300, f"pence trap: {ticker} {px} {ccy} -> {value:,.2f}"
+        print(f"pence guard ok: {ticker} {px} {ccy} -> {value:,.2f} {config.BOOK_CURRENCY}")
 
 
 if __name__ == "__main__":
