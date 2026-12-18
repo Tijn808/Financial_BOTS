@@ -79,7 +79,7 @@ def scanner_is_running() -> bool:
 import config
 import state as st
 from data.edgar import resolve_ticker
-from scanners import activist, dilution, discovery, form4, squeeze, grants
+from scanners import activist, dilution, discovery, form4, squeeze
 
 WATCHLIST_FILE = Path("watchlist.json")
 
@@ -451,8 +451,6 @@ def run_loop() -> None:
         print("Watchlist is empty — add tickers with:  python main.py --add AAPL")
 
     state = st.load()
-    _grants_cycle = 0
-    _GRANTS_EVERY = max(1, 7200 // config.POLL_INTERVAL)  # run grants ~every 2h
 
     while True:
         # Alert renderers record flags through this binding rather than having
@@ -491,26 +489,11 @@ def run_loop() -> None:
             print(f"  [activist] Fatal: {e}")
 
         try:
-            print(" 13D/G fast lane (TINA institutional holdings)")
-            activist.run_tina(wl, state)
-        except Exception as e:
-            print(f"  [activist-tina] Fatal: {e}")
-
-        try:
             print(" Discovery (small-cap insider buys)")
             discovery.run(state)
         except Exception as e:
             print(f"  [discovery] Fatal: {e}")
         st.checkpoint(state)
-
-        if _grants_cycle % _GRANTS_EVERY == 0:
-            try:
-                print(" Government grants/contracts (USASpending)")
-                grants.run(state)
-            except Exception as e:
-                print(f"  [grants] Fatal: {e}")
-            st.checkpoint(state)
-        _grants_cycle += 1
 
         st.prune_old_cluster_data(state, config.CLUSTER_WINDOW_DAYS)
         # Ledger keeps a much longer window than clusters — accumulation is a

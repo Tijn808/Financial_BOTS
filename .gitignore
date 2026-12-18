@@ -12,3 +12,5 @@ logs.txt
 daily_log.json
 filters.json
 watchlist.json
+.venv*/
+.vscode/

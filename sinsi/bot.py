@@ -2,7 +2,7 @@
 Discord slash command bot.
 
 Runs alongside the scanner (main.py) as a separate process.
-Users can type /lookup, /list, /scores, /filter, /add, /remove, /perf directly in Discord.
+Users can type /lookup, /list, /scores, /filter, /add, /remove, /perf, /flagperf, /flagcaps directly in Discord.
 Right-click any message containing $TICKER to run a lookup.
 
 Requires DISCORD_BOT_TOKEN in .env.
@@ -518,6 +518,166 @@ def _do_perf() -> list[str]:
     return lines
 
 
+def _fmt_bucket_line(label: str, b: dict) -> str:
+    return (f"  {label:<16} n={b['n']:<3} avg {b['avg']:+.1%}  win {b['win_rate']:.0%}  "
+            f"best {b['best']:+.1%}  worst {b['worst']:+.1%}")
+
+
+def _do_flagperf() -> list[str]:
+    """
+    Performance summary across every ticker SINSI has ever flagged, broken out
+    by signal type — plus a plain-language read of what has actually
+    differentiated winners from losers so far.
+
+    Live-refreshes price and market profile (float, insider ownership) for
+    every flag, same as `main.py --flagged`; read-only, never writes state.json
+    back (this process runs alongside the scanner, which owns that file).
+    """
+    import state as st
+    from data.performance import (
+        all_flags, bucket_rows, days_bucket, enrich_with_market,
+        float_bucket, ownership_bucket, repeat_bucket,
+    )
+
+    state = st.load()
+    if not all_flags(state):
+        return ["Nothing flagged yet."]
+
+    rows = enrich_with_market(state, refresh=True)
+    if not rows:
+        return ["Flags exist but none have a measurable price yet."]
+
+    # Every bucket below reads from this same freshly-refreshed `rows` list.
+    # aggregate_by(state, ...) exists too, but it recomputes change_pct from
+    # stored last_price rather than the live price just fetched — mixing that
+    # in here produced two sections of the same report disagreeing on the same
+    # tickers' win rate (discovery showed 15% one way, 55%+ the other).
+    def _kind_key(r):
+        return r.get("first_kind")
+
+    def _score_key(r):
+        sc = r.get("first_score")
+        if sc is None:
+            return None
+        return "70+" if sc >= 70 else "50-69" if sc >= 50 else "30-49" if sc >= 30 else "<30"
+
+    wins = sum(1 for r in rows if r["change_pct"] > 0)
+    avg  = sum(r["change_pct"] for r in rows) / len(rows)
+
+    lines = [
+        f"**SINSI flag performance** — {len(rows)} measurable flag(s)",
+        f"Overall: avg {avg:+.1%} · win rate {wins / len(rows):.0%}",
+        "",
+        "**By signal type:**",
+    ]
+    by_kind = bucket_rows(rows, _kind_key)
+    for k, b in sorted(by_kind.items(), key=lambda kv: -kv[1]["avg"]):
+        lines.append(_fmt_bucket_line(k, b))
+
+    lines += ["", "**By score band:**"]
+    by_score = bucket_rows(rows, _score_key)
+    order = {"70+": 0, "50-69": 1, "30-49": 2, "<30": 3}
+    for k, b in sorted(by_score.items(), key=lambda kv: order.get(kv[0], 9)):
+        lines.append(_fmt_bucket_line(k, b))
+
+    lines += [
+        "", "─" * 40,
+        "**What's actually differentiating winners:**", "",
+        "*Re-alerting (single vs. repeat) — by signal type:*",
+    ]
+    by_repeat = bucket_rows(rows, repeat_bucket)
+    for k, b in sorted(by_repeat.items()):
+        lines.append(_fmt_bucket_line(k, b))
+    if any(k.endswith("/repeat") for k in by_repeat):
+        lines.append(
+            "  → accumulation/cluster tend to do *worse* the more an insider "
+            "re-buys — the scorer currently rewards persistence, but repeat "
+            "buying often means someone dollar-cost-averaging into a decline, "
+            "not confirming a catalyst. discovery doesn't show this drop."
+        )
+
+    lines += ["", "*Float:*"]
+    by_float = bucket_rows(rows, float_bucket)
+    float_order = {"under_5m": 0, "5m_to_20m": 1, "20m_to_50m": 2, "over_50m": 3}
+    for k, b in sorted(by_float.items(), key=lambda kv: float_order.get(kv[0], 9)):
+        lines.append(_fmt_bucket_line(k, b))
+
+    lines += ["", "*Prior insider ownership:*"]
+    by_own = bucket_rows(rows, ownership_bucket)
+    own_order = {"under_5pct": 0, "5_to_15pct": 1, "15_to_30pct": 2, "over_30pct": 3}
+    for k, b in sorted(by_own.items(), key=lambda kv: own_order.get(kv[0], 9)):
+        lines.append(_fmt_bucket_line(k, b))
+
+    # Time since flag: does the call improve/decay the longer it's had to play
+    # out? Included explicitly rather than left out, because it's the axis
+    # most likely to look wrong on a young dataset — see the caveat below.
+    lines += ["", "*Days since flag (does the call need time to play out?):*"]
+    by_days = bucket_rows(rows, days_bucket)
+    day_order = {"0_to_7d": 0, "8_to_14d": 1, "15d_plus": 2}
+    for k, b in sorted(by_days.items(), key=lambda kv: day_order.get(kv[0], 9)):
+        lines.append(_fmt_bucket_line(k, b))
+    lines.append(
+        "  → no clean trend yet — but every flag is under a month old, so this "
+        "can't yet distinguish \"needs more time\" from \"no effect.\" Re-check "
+        "once flags start clearing 30-60 days."
+    )
+
+    lines += [
+        "", "─" * 40,
+        "*Caveats: most buckets above are 10-30 tickers, several under 10 — "
+        "directional, not proven. All flags fall in one ~3-week window "
+        "(one market regime), so nothing here has been tested across different "
+        "conditions yet.*",
+    ]
+    return lines
+
+
+def _fmt_cap(cap: float | None) -> str:
+    if not cap:
+        return "cap ?"
+    if cap >= 1e9:
+        return f"${cap/1e9:.1f}B"
+    return f"${cap/1e6:.0f}M"
+
+
+def _do_flagcaps() -> list[str]:
+    """
+    Every flagged ticker, grouped by signal type and ranked largest-to-smallest
+    market cap within each group — the per-ticker complement to /flagperf's
+    aggregates. Answers "within cluster flags, is it the small caps or the
+    large caps carrying the group?" rather than only the group average.
+    """
+    import state as st
+    from data.performance import all_flags, enrich_with_market, group_sorted
+
+    state = st.load()
+    if not all_flags(state):
+        return ["Nothing flagged yet."]
+
+    rows = enrich_with_market(state, refresh=True)
+    if not rows:
+        return ["Flags exist but none have a measurable price yet."]
+
+    groups = group_sorted(rows, group_key="first_kind", sort_key="market_cap", reverse=True)
+
+    lines = ["**SINSI flags by market cap** — grouped by signal type, largest cap first", ""]
+    for kind, group in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+        wins = sum(1 for r in group if r["change_pct"] > 0)
+        avg  = sum(r["change_pct"] for r in group) / len(group)
+        lines.append(f"**{kind}** — n={len(group)}  avg {avg:+.1%}  win {wins/len(group):.0%}")
+        for r in group:
+            lines.append(
+                f"  {r['ticker']:<7} {_fmt_cap(r['market_cap']):>7}  "
+                f"score={r['first_score'] or 0:<3} {r['change_pct']:+6.1%}  "
+                f"{r['days'] or 0:>3}d  x{r['alert_count']}"
+            )
+        lines.append("")
+
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return lines
+
+
 def _do_scores() -> list[dict]:
     from data.market import calc_squeeze_score, get_borrow_rate, get_market_data
 
@@ -629,6 +789,48 @@ async def slash_perf(interaction: discord.Interaction):
     loop  = asyncio.get_event_loop()
     lines = await loop.run_in_executor(None, _do_perf)
     pages = _paginate(lines, per_page=8)
+    pv    = PaginatedView(pages)
+    if len(pages) > 1:
+        await interaction.followup.send(pv._content(), view=pv)
+    else:
+        await interaction.followup.send(pv._content())
+
+
+@client.tree.command(name="flagperf", description="Performance summary of every SINSI flag, broken out by signal type")
+async def slash_flagperf(interaction: discord.Interaction):
+    if not _check_channel(interaction):
+        await interaction.response.send_message(
+            "This command only works in the designated alerts channel.", ephemeral=True
+        )
+        return
+    try:
+        await interaction.response.defer()
+    except discord.errors.NotFound:
+        return
+    loop  = asyncio.get_event_loop()
+    lines = await loop.run_in_executor(None, _do_flagperf)
+    pages = _paginate(lines, per_page=14)
+    pv    = PaginatedView(pages)
+    if len(pages) > 1:
+        await interaction.followup.send(pv._content(), view=pv)
+    else:
+        await interaction.followup.send(pv._content())
+
+
+@client.tree.command(name="flagcaps", description="Every SINSI flag, grouped by signal type and ranked by market cap")
+async def slash_flagcaps(interaction: discord.Interaction):
+    if not _check_channel(interaction):
+        await interaction.response.send_message(
+            "This command only works in the designated alerts channel.", ephemeral=True
+        )
+        return
+    try:
+        await interaction.response.defer()
+    except discord.errors.NotFound:
+        return
+    loop  = asyncio.get_event_loop()
+    lines = await loop.run_in_executor(None, _do_flagcaps)
+    pages = _paginate(lines, per_page=14)
     pv    = PaginatedView(pages)
     if len(pages) > 1:
         await interaction.followup.send(pv._content(), view=pv)

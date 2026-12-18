@@ -1173,15 +1173,23 @@ def post_grant_alert(
     # Corroborating disclosure. A USASpending row is an accounting record; an
     # 8-K is the company telling the market. Its absence is informative too —
     # a supposedly material award the company never disclosed is worth a second
-    # look at whether it is really material.
-    disclosure = None
+    # look at whether it is really material. But absence has to be established
+    # rather than assumed, so a lookup that failed is now reported as a failure
+    # instead of being printed as a confirmed "never announced".
+    #
+    # Matched against the signing date, since that is when the company's
+    # disclosure obligation attaches. The period of performance often starts
+    # weeks later, and matching on it hid filings made on the day of signing.
+    _UNAVAILABLE = {"status": "unavailable", "reason": "lookup error"}
+    disclosure = _UNAVAILABLE
     if ticker:
         try:
             from data.company_news import nearest_disclosure
-            disclosure = nearest_disclosure(ticker, start_date)
+            disclosure = nearest_disclosure(
+                ticker, detail.get("date_signed") or start_date)
         except Exception:
-            disclosure = None
-    if disclosure:
+            disclosure = _UNAVAILABLE
+    if disclosure["status"] == "found":
         # Read what the 8-K actually contains rather than inferring from its
         # date. Proximity alone is not evidence: SIGA filed an 8-K the same day
         # one of its award periods began and it was a quarterly-results filing,
@@ -1192,8 +1200,8 @@ def post_grant_alert(
         except Exception:
             info = {"items": [], "summary": "", "contract_related": False}
 
-        when = ("the same day the award began" if disclosure["gap_days"] == 0
-                else f"{disclosure['gap_days']} day(s) from the award start")
+        when = ("the same day the award was signed" if disclosure["gap_days"] == 0
+                else f"{disclosure['gap_days']} day(s) from signing")
         lines = [f"8-K filed **{disclosure['filed']}** — {when}"]
         if info.get("items"):
             lines.append("· " + " · ".join(f"**Item {c}** {lbl}"
@@ -1208,11 +1216,18 @@ def post_grant_alert(
         lines.append(f"[Read the filing]({disclosure['url']})")
         fields.append({"name": "📑 Company Disclosure (8-K)",
                        "value": "\n".join(lines)[:1024], "inline": False})
+    elif ticker and disclosure["status"] == "none":
+        fields.append({
+            "name":   "📑 Company Disclosure (8-K)",
+            "value":  "No 8-K filed near the signing date — not yet announced, "
+                      "or not deemed material by the company",
+            "inline": False,
+        })
     elif ticker:
         fields.append({
             "name":   "📑 Company Disclosure (8-K)",
-            "value":  "No 8-K filed near this award date — not yet announced, "
-                      "or not deemed material by the company",
+            "value":  f"Could not check EDGAR ({disclosure.get('reason', 'unknown')}) "
+                      "— this is not evidence either way",
             "inline": False,
         })
 
@@ -1250,7 +1265,7 @@ def post_grant_alert(
         recip = usaspending_recipient_url(award)
         if recip:
             buttons.append(("🏛️ All Federal Awards", recip))
-    if disclosure:
+    if disclosure["status"] == "found":
         buttons.append(("📑 8-K", disclosure["url"]))
 
     payload: dict = {"embeds": [embed]}

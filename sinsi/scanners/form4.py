@@ -28,7 +28,6 @@ import time
 import config
 import discord_bot
 import state as st
-import tina_bridge
 from alerts import InsiderBuyAlert
 from data import accumulation, edgar, performance
 from data.dispositions import classify_dispositions
@@ -289,30 +288,6 @@ def _scan_company(ticker: str, cik: str, state: dict, seed_budget: list[int] | N
                     print(f"    → First flag for {ticker}"
                           + (f" at ${px:.2f}" if px else " (price unavailable)"))
                 time.sleep(1)
-
-            # SINSI × TINA bridge: check if this ticker is also held institutionally
-            try:
-                institutions = tina_bridge.get_institutional_holdings(ticker)
-                if institutions:
-                    key = f"confluence:{filing['accession']}"
-                    if not st.is_seen(state, key):
-                        st.mark_seen(state, key)
-                        print(
-                            f"    → Confluence: {ticker} held by "
-                            f"{len(institutions)} TINA fund(s)"
-                        )
-                        discord_bot.post_confluence(
-                            ticker=ticker,
-                            company=details["company"],
-                            filing=filing,
-                            details=details,
-                            txn=txn,
-                            score=score,
-                            institutions=institutions,
-                        )
-                        time.sleep(1)
-            except Exception as e:
-                print(f"    [bridge] Confluence check failed: {e}")
 
             st.add_cluster_buy(state, cik, {
                 "owner_name": details["owner_name"],

@@ -106,6 +106,28 @@ MIN_BUY_MEGA_CAP       = 100_000       # $100K minimum for $5B+ companies
 # Suppress squeeze score on large caps — it's not a relevant signal above this
 SQUEEZE_SUPPRESS_CAP   = 2_000_000_000 # $2B
 
+# ── Large-cap discovery lane ──────────────────────────────────────────────────
+# Discovery's screen (filters.json) deliberately targets small caps — "where
+# nobody else is looking". That left a size band with no lane at all: the
+# watchlist scanner only sees tickers named in advance, and the discovery screen
+# rejects anything above filters.json market_cap.max ($500M). A mega-cap insider
+# cluster could therefore never alert from either path, however large.
+#
+# Measured against the case that exposed it: three Pfizer insiders — two
+# directors and the Chairman/CEO — bought ~$2.96M between 2026-08-05 and
+# 2026-08-12, none on a 10b5-1 plan, and the stock ran +10.7% over the three
+# weeks that followed. Every one of those buys cleared MIN_BUY_MEGA_CAP tenfold
+# and the group cleared CLUSTER_MIN_TOTAL_USD thirtyfold. Nothing fired.
+#
+# This lane only ever runs on names the small-cap screen has already rejected
+# for being too big, and its gates are far stricter than the small-cap ones: at
+# this size a lone six-figure buy is noise, so it takes either a real
+# multi-insider cluster or a large buy from someone who runs the company.
+LARGECAP_LANE_ENABLED    = True
+LARGECAP_LANE_MIN_CAP    = 5_000_000_000  # $5B — mega cap only, not every large cap
+LARGECAP_CLUSTER_MIN_USD = 500_000        # 2+ distinct insiders, this much between them
+LARGECAP_EXEC_MIN_USD    = 250_000        # or one CEO/CFO-level buy of this size
+
 # Fetch more filings for large caps (more insiders filing)
 LOOKUP_FILING_LIMIT    = 40            # raised from 15
 

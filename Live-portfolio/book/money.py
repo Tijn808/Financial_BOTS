@@ -54,3 +54,11 @@ def to_book(amount: float, currency: str, fx: float | None = None) -> float:
 def symbol(currency: str) -> str:
     major = normalise(currency)[0]
     return {"GBP": "£", "USD": "$", "EUR": "€"}.get(major, f"{major} ")
+
+
+def show(amount: float) -> str:
+    """An amount held in book money, written in the display currency. Falls back to book money without a rate."""
+    try:
+        return f"{'-' if amount < 0 else ''}{symbol(config.DISPLAY_CURRENCY)}{abs(amount) * rate(config.BOOK_CURRENCY, config.DISPLAY_CURRENCY):,.0f}"
+    except RateError:
+        return f"{'-' if amount < 0 else ''}{symbol(config.BOOK_CURRENCY)}{abs(amount):,.0f}"

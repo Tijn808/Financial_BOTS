@@ -372,6 +372,49 @@ def run(state: dict) -> None:
                 passes = True
                 is_director_special = True
 
+        # ── Large-cap lane ─────────────────────────────────────────────────
+        # The screen above is deliberately small-cap only, which left mega-cap
+        # insider clusters with no path to an alert from either scanner. This
+        # runs only on names that screen has just rejected, and gates them far
+        # harder: at this size a lone six-figure buy is noise, so it takes a
+        # real multi-insider cluster or a large buy from someone senior.
+        is_largecap_lane = False
+        if not passes and config.LARGECAP_LANE_ENABLED:
+            lc_cap = market.get("market_cap")
+            if lc_cap is not None and lc_cap >= config.LARGECAP_LANE_MIN_CAP:
+                # Seed before asking about a cluster. The backfill below only
+                # runs once the small-cap screen has passed, so a large cap has
+                # no ledger history at all and no cluster could ever form for
+                # it — which is why Pfizer's three buyers never registered as a
+                # group even though one of the three filings was processed.
+                if not accumulation.is_seeded(state, cik) and seed_budget > 0:
+                    n = accumulation.seed_company(
+                        state, cik, config.ACCUM_SEED_DAYS, max_filings=120
+                    )
+                    seed_budget -= 1
+                    if n:
+                        print(f"  [discovery] {ticker} — large-cap lane seeded {n} buy(s)")
+
+                lc_cluster = accumulation.get_issuer_cluster(
+                    state, cik, config.CLUSTER_WINDOW_DAYS, market.get("price")
+                )
+                lc_total = sum(c["value"] for c in lc_cluster)
+                lc_is_cluster = (
+                    len(lc_cluster) >= config.CLUSTER_MIN_INSIDERS
+                    and lc_total >= config.LARGECAP_CLUSTER_MIN_USD
+                )
+                lc_is_exec = (
+                    _is_qualifying_role(details, "exec")
+                    and best_txn["value"] >= config.LARGECAP_EXEC_MIN_USD
+                )
+                if lc_is_cluster or lc_is_exec:
+                    passes = is_largecap_lane = True
+                    why = (f"{len(lc_cluster)} insiders, ${lc_total:,.0f}"
+                           if lc_is_cluster
+                           else f"{details.get('role', '?')} bought "
+                                f"${best_txn['value']:,.0f}")
+                    print(f"  [discovery] {ticker} — large-cap lane ({why})")
+
         if not passes:
             continue
 
@@ -427,7 +470,7 @@ def run(state: dict) -> None:
                 state, cik, details["owner_name"], stats
             )
 
-        if score < min_score and not is_director_special:
+        if score < min_score and not is_director_special and not is_largecap_lane:
             print(f"  [discovery] {ticker} — near miss (score {score} < {min_score}, role: {details.get('role', '?')}, buy: ${best_txn['value']:,.0f})")
             _append_daily("near_misses", {
                 "ticker":  ticker,
@@ -454,7 +497,7 @@ def run(state: dict) -> None:
         squeeze_score, squeeze_factors = calc_squeeze_score(market, borrow_rate)
 
         print(
-            f"  [discovery] {'🎯' if is_director_special else '✓'} {ticker} — "
+            f"  [discovery] {'🏛️' if is_largecap_lane else '🎯' if is_director_special else '✓'} {ticker} — "
             f"score {score} · {details['role']} bought ${best_txn['value']:,.0f}"
         )
         _append_daily("discoveries", {
@@ -479,7 +522,10 @@ def run(state: dict) -> None:
             score        = score,
             sig_factors  = sig_factors,
             market       = market,
-            squeeze_score   = squeeze_score if squeeze_score >= 30 else None,
+            # A short squeeze is not a live mechanism at mega-cap size, so the
+            # lane that exists to surface those names does not carry the field.
+            squeeze_score   = (squeeze_score if squeeze_score >= 30
+                               and not is_largecap_lane else None),
             squeeze_factors = squeeze_factors,
             borrow_rate     = borrow_rate,
             accum_stats     = stats,

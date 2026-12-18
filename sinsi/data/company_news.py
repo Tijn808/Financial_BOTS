@@ -31,27 +31,33 @@ warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
 _LOOKBACK_DAYS = 45
 
 
-def recent_disclosures(ticker: str, days: int = _LOOKBACK_DAYS) -> list[dict]:
+def recent_disclosures(ticker: str, days: int = _LOOKBACK_DAYS) -> list[dict] | None:
     """
     Recent 8-K filings for `ticker`, newest first.
 
-    Returns [{form, filed, url}]. Empty on any failure — corroboration is a
-    bonus on the card, never a reason for an alert to fail to post.
+    Returns [{form, filed, url}], or None when the question could not be asked
+    at all — EDGAR rate-limited the scanner, or the ticker would not resolve to
+    a CIK. None and [] are different facts, and the caller must keep them apart:
+    [] means EDGAR answered and the company filed nothing, None means we do not
+    know. Collapsing the two is how the card came to print "not yet announced"
+    about an award that had in fact been disclosed.
+
+    Neither outcome is ever a reason for an alert to fail to post.
     """
     from data import edgar
 
     try:
         resolved = edgar.resolve_ticker(ticker)
     except Exception:
-        return []
+        return None
     if not resolved:
-        return []
+        return None
     cik, _ = resolved
 
     try:
         filings = edgar.fetch_recent_filings(cik, {"8-K"}, days)
     except Exception:
-        return []
+        return None
 
     out = []
     for f in filings:
@@ -66,25 +72,52 @@ def recent_disclosures(ticker: str, days: int = _LOOKBACK_DAYS) -> list[dict]:
     return out
 
 
-def nearest_disclosure(ticker: str, award_date: str | None,
-                       window_days: int = 21) -> dict | None:
+def nearest_disclosure(ticker: str, signing_date: str | None,
+                       window_days: int = 21) -> dict:
     """
-    The 8-K closest to the award date, if one landed near it.
+    The 8-K closest to the date the award was signed.
+
+    Pass the SIGNING date, not the period-of-performance start. A company's
+    disclosure obligation attaches when it signs, and performance often begins
+    a month or a quarter later: Personalis signed a VA task order on 2026-08-20
+    and filed its 8-K the same day, for performance starting 2026-09-30. Judged
+    against the start date that filing sat 41 days out, fell outside the window,
+    and the card announced that the company had never disclosed the award.
+
+    Always returns a dict carrying a "status":
+
+        "found"       — a filing landed within the window; the filing's fields
+                        (form, filed, url, gap_days) are merged in
+        "none"        — EDGAR answered, and nothing was near the signing date
+        "unavailable" — the question could not be asked; "reason" says why
+
+    "none" is a real finding the card is entitled to report: a company that
+    never disclosed a supposedly material award is worth a second look at
+    whether it really is material. "unavailable" is not a finding at all and
+    must never be rendered as one.
 
     A window rather than an exact match: the government's recorded action date
-    and the company's disclosure rarely coincide, and the 8-K is often filed a
-    few days either side. Returns None when nothing is close enough, which the
-    card reports honestly rather than hiding.
+    and the company's disclosure still need not coincide, and the 8-K may be
+    filed a few days either side.
     """
-    if not award_date:
-        return None
+    if not signing_date:
+        return {"status": "unavailable", "reason": "no signing date on the record"}
     try:
-        target = date.fromisoformat(award_date)
+        target = date.fromisoformat(signing_date)
     except (ValueError, TypeError):
-        return None
+        return {"status": "unavailable", "reason": "unreadable signing date"}
+
+    # fetch_recent_filings counts back from today, so ask for enough history to
+    # cover the whole window around the signing date. Without this an award
+    # signed longer ago than the default lookback returns nothing and reads as
+    # "never disclosed" when the filing was simply never fetched.
+    span = (date.today() - target).days + window_days
+    filings = recent_disclosures(ticker, days=max(_LOOKBACK_DAYS, span))
+    if filings is None:
+        return {"status": "unavailable", "reason": "EDGAR lookup failed"}
 
     best, best_gap = None, None
-    for d in recent_disclosures(ticker):
+    for d in filings:
         try:
             gap = abs((date.fromisoformat(d["filed"]) - target).days)
         except (ValueError, TypeError):
@@ -92,9 +125,9 @@ def nearest_disclosure(ticker: str, award_date: str | None,
         if gap <= window_days and (best_gap is None or gap < best_gap):
             best, best_gap = d, gap
 
-    if best:
-        best = {**best, "gap_days": best_gap}
-    return best
+    if best is None:
+        return {"status": "none"}
+    return {**best, "status": "found", "gap_days": best_gap}
 
 
 # 8-K item numbers, by what they actually tell you. Proximity in time is not

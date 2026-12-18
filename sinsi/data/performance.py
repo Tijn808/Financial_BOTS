@@ -24,6 +24,7 @@ peak/low are updated opportunistically — whenever any scanner happens to have
 fresh market data for the ticker — so no extra API calls are made for them.
 """
 
+import time
 from datetime import date, datetime, timezone
 
 # Keep the per-ticker alert log bounded; a heavily-alerting ticker should not
@@ -235,6 +236,157 @@ def aggregate_by(state: dict, field: str) -> dict[str, dict]:
         b["win_rate"] = b["wins"] / b["n"] if b["n"] else 0.0
 
     return buckets
+
+
+# ── Market-enriched breakdown ───────────────────────────────────────────────────
+#
+# aggregate_by() only ever groups by fields already sitting in the flag record
+# itself (kind, score). Answering "what actually differentiates the winners"
+# needs a few more axes — float, prior insider ownership, whether the same
+# ticker kept re-alerting — none of which are stored on the flag, because they
+# describe the company, not the call. These are fetched fresh from Finviz
+# (get_market_data), which the caller already has to do to refresh price
+# anyway, so this rides along on that request rather than costing a second one.
+#
+# Two findings that came out of this the first time it was run and are worth
+# re-checking as the sample grows:
+#   - accumulation/cluster flags that alert AGAIN do markedly worse than ones
+#     that only ever fired once — the opposite of what the scoring rewards.
+#     Discovery flags don't show the same drop.
+#   - float in the 20-50M share band outperforms both thinner and wider floats.
+
+def enrich_with_market(
+    state: dict, refresh: bool = True, sleep_between: float = 1.1
+) -> list[dict]:
+    """
+    Every measurable flag's outcome, joined with the issuer's current market
+    profile (cap, float, insider ownership, short interest).
+
+    refresh=False skips the Finviz calls and uses only what summarise_flag can
+    already tell from stored state (no market_cap/float/held_pct — those are
+    never persisted on the flag). Callers that just want the fast path can use
+    that; the differentiator breakdowns below need refresh=True.
+
+    Throttled the same way every other per-ticker Finviz loop in this codebase
+    is (see bot._do_perf, bot._do_scores, main.cmd_flagged) — one call per
+    ticker with a pause between, since get_market_data's caching only covers
+    repeat lookups within its TTL, not a fresh fetch across ~100 tickers back
+    to back.
+    """
+    from data.market import get_market_data
+
+    entries = all_flags(state)
+    rows = []
+    for i, entry in enumerate(entries):
+        price, market = None, {}
+        if refresh:
+            try:
+                market = get_market_data(entry["ticker"]) or {}
+                price = market.get("price")
+            except Exception:
+                market = {}
+            if i < len(entries) - 1:
+                time.sleep(sleep_between)
+        row = summarise_flag(entry, price)
+        if row["change_pct"] is None:
+            continue
+        row["market_cap"]         = market.get("market_cap")
+        row["float_shares"]       = market.get("float_shares")
+        row["held_pct_insiders"]  = market.get("held_pct_insiders")
+        row["short_pct_float"]    = market.get("short_pct_float")
+        rows.append(row)
+    return rows
+
+
+def bucket_rows(rows: list[dict], keyfn) -> dict[str, dict]:
+    """
+    Generic bucketer over enrich_with_market() rows: group by keyfn(row),
+    dropping rows where keyfn returns None (field unavailable).
+
+    Same bucket shape as aggregate_by() — n/avg/win_rate/best/worst — so the
+    two can share a formatter regardless of which axis produced them.
+    """
+    buckets: dict[str, dict] = {}
+    for row in rows:
+        key = keyfn(row)
+        if key is None:
+            continue
+        b = buckets.setdefault(key, {"n": 0, "sum": 0.0, "wins": 0, "best": None, "worst": None})
+        cp = row["change_pct"]
+        b["n"]   += 1
+        b["sum"] += cp
+        if cp > 0:
+            b["wins"] += 1
+        if b["best"] is None or cp > b["best"]:
+            b["best"] = cp
+        if b["worst"] is None or cp < b["worst"]:
+            b["worst"] = cp
+
+    for b in buckets.values():
+        b["avg"]      = b["sum"] / b["n"] if b["n"] else 0.0
+        b["win_rate"] = b["wins"] / b["n"] if b["n"] else 0.0
+    return buckets
+
+
+def group_sorted(rows: list[dict], group_key: str, sort_key: str, reverse: bool = True) -> dict[str, list[dict]]:
+    """
+    Every row, grouped by `group_key` and sorted by `sort_key` within each
+    group — the per-ticker complement to bucket_rows()'s aggregates.
+
+    Rows missing `sort_key` (market cap is unavailable for some tickers, e.g.
+    Finviz has no listing) sort to the end of their group rather than being
+    dropped or landing at an arbitrary position among the ranked ones — a
+    company we couldn't size is a fact worth showing, not hiding.
+    """
+    groups: dict[str, list[dict]] = {}
+    for row in rows:
+        key = row.get(group_key)
+        if key is None:
+            continue
+        groups.setdefault(key, []).append(row)
+
+    for group in groups.values():
+        group.sort(
+            key=lambda r: (r.get(sort_key) is None, -(r.get(sort_key) or 0) if reverse else (r.get(sort_key) or 0)),
+        )
+    return groups
+
+
+def repeat_bucket(row: dict) -> str | None:
+    """'kind/single' vs 'kind/repeat' — has this ticker alerted more than once?"""
+    kind = row.get("first_kind")
+    if not kind:
+        return None
+    return f"{kind}/{'repeat' if row.get('alert_count', 1) > 1 else 'single'}"
+
+
+def float_bucket(row: dict) -> str | None:
+    f = row.get("float_shares")
+    if not f:
+        return None
+    if f < 5e6:   return "under_5m"
+    if f < 20e6:  return "5m_to_20m"
+    if f < 50e6:  return "20m_to_50m"
+    return "over_50m"
+
+
+def ownership_bucket(row: dict) -> str | None:
+    h = row.get("held_pct_insiders")
+    if h is None:
+        return None
+    if h < 0.05:  return "under_5pct"
+    if h < 0.15:  return "5_to_15pct"
+    if h < 0.30:  return "15_to_30pct"
+    return "over_30pct"
+
+
+def days_bucket(row: dict) -> str | None:
+    d = row.get("days")
+    if d is None:
+        return None
+    if d <= 7:    return "0_to_7d"
+    if d <= 14:   return "8_to_14d"
+    return "15d_plus"
 
 
 # ── Ambient state binding ─────────────────────────────────────────────────────
